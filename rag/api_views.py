@@ -5,14 +5,13 @@ import hmac
 from uuid import uuid4
 
 from django.conf import settings
-import jwt
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import api_serializers
-from .services import authorization_service, chat_memory, ingestion_service, mem0_memory, rag_service
+from .services import authorization_service, chat_memory, ingestion_service, rag_service, token_service
 from .services.anonymous_session import get_chat_owner
 from .services.exceptions import AuthError, ChatbotError, InvalidRequestError
 
@@ -33,26 +32,23 @@ def _validate_user_token(request, user_id=None, email=None, workspace_id=None, r
     scheme, _, token = authorization.partition(" ")
     if scheme.casefold() != "bearer" or not token:
         raise AuthError("A valid account token is required.")
-    try:
-        claims = jwt.decode(token, settings.CHAT_JWT_SECRET, algorithms=["HS256"])
-    except jwt.InvalidTokenError as exc:
-        raise AuthError("The account token is invalid or expired.") from exc
-
-    token_user_id = claims.get("id") or claims.get("_id") or claims.get("sub")
-    if not token_user_id:
-        raise AuthError("The account token does not contain a user ID.")
-    token_user_id = str(token_user_id)
+    claims = token_service.decode_chat_token(token)
+    if claims.get("type") not in (None, "access"):
+        raise AuthError("The account token is invalid or expired.")
+    token_user_id = token_service.user_id_from_claims(claims)
     if user_id and token_user_id != str(user_id):
         raise AuthError("The account token does not match the supplied user ID.")
     token_email = claims.get("email")
     if email and token_email and email.strip().casefold() != str(token_email).strip().casefold():
         raise AuthError("The account token does not match the supplied email.")
+    workspace_id = workspace_id or token_service.workspace_id_from_claims(claims)
     scope = authorization_service.resolve_scope(token_user_id, email=email or token_email,
                                                 workspace_id=workspace_id)
     return (token_user_id, scope) if return_scope else token_user_id
 
 
-def _set_chat_owner(request, user_id):
+def _set_chat_owner(request, user_id, workspace_id=None):
+    request.chat_workspace_id = workspace_id
     if user_id:
         owner_hash = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
         request.session["chat_owner_id"] = f"account:{owner_hash[:56]}"
@@ -72,7 +68,8 @@ class AskView(APIView):
                 request, data.get("user_id"), data.get("email"), data.get("workspace_id") or None,
                 return_scope=True)
             http_request = request._request
-            _set_chat_owner(http_request, token_user_id)
+            _set_chat_owner(http_request, token_user_id,
+                            resolved_scope.workspace_id if resolved_scope else None)
             owner_id = get_chat_owner(http_request)
             session_id = data.get("session_id")
             session = chat_memory.get_session(http_request, session_id) if session_id else None
@@ -83,7 +80,7 @@ class AskView(APIView):
             edit_index = data.get("edit_index")
             service_edit_index = None
             passed_history = data.get("history")
-            if passed_history:
+            if settings.CHAT_CONTEXT_ENABLED and passed_history:
                 history = []
                 for turn in passed_history:
                     if isinstance(turn, dict):
@@ -95,8 +92,10 @@ class AskView(APIView):
                             history.append({"question": str(q), "answer": str(a or "")})
                         elif a and history and not history[-1].get("answer"):
                             history[-1]["answer"] = str(a)
-            else:
+            elif settings.CHAT_CONTEXT_ENABLED:
                 history = history_state["turns"]
+            else:
+                history = []
             if edit_index is not None:
                 offset = history_state["offset"]
                 if not offset <= edit_index < offset + len(history):
@@ -104,9 +103,8 @@ class AskView(APIView):
                         f"This turn is outside the {chat_memory.MAX_TURNS}-turn edit history. "
                         "Refresh the chat and edit a more recent turn."
                     )
-                service_edit_index = edit_index - offset
+                service_edit_index = edit_index - offset if settings.CHAT_CONTEXT_ENABLED else None
 
-            memory_identity = resolved_scope.chat_owner_id if resolved_scope else owner_id
             result = rag_service.ask(
                 data["question"],
                 top_k=data.get("top_k"),
@@ -116,7 +114,7 @@ class AskView(APIView):
                 user_id=token_user_id or owner_id,
                 email=data.get("email") or None,
                 history=history,
-                workspace_id=data.get("workspace_id") or None,
+                workspace_id=resolved_scope.workspace_id if resolved_scope else None,
                 resolved_scope=resolved_scope,
             )
             session = chat_memory.save_exchange(
@@ -127,10 +125,8 @@ class AskView(APIView):
                 sources=result.get("sources", []),
                 session_id=session_id,
                 edit_index=edit_index,
+                workspace_id=resolved_scope.workspace_id if resolved_scope else None,
             )
-            if edit_index is None and not result.get("blocked"):
-                mem0_memory.add_async(data["question"], result["answer"], memory_identity,
-                                      data.get("workspace_id") or None)
             return Response({
                 **result,
                 "sources": result.get("sources", []),
@@ -172,7 +168,8 @@ class SearchView(APIView):
             token_user_id, resolved_scope = _validate_user_token(
                 request, data.get("user_id"), data.get("email"), data.get("workspace_id") or None,
                 return_scope=True)
-            _set_chat_owner(request._request, token_user_id)
+            _set_chat_owner(request._request, token_user_id,
+                            resolved_scope.workspace_id if resolved_scope else None)
             result = rag_service.search(
                 data["query"],
                 top_k=data.get("top_k"),
@@ -182,7 +179,7 @@ class SearchView(APIView):
                 hops=data.get("hops"),
                 user_id=token_user_id or get_chat_owner(request._request),
                 email=data.get("email") or None,
-                workspace_id=data.get("workspace_id") or None,
+                workspace_id=resolved_scope.workspace_id if resolved_scope else None,
                 resolved_scope=resolved_scope,
             )
             return Response(result)
@@ -206,9 +203,9 @@ class ChatListView(APIView):
 
     def get(self, request):
         try:
-            user_id = _validate_user_token(request)
-            _set_chat_owner(request._request, user_id)
-            return Response({"sessions": chat_memory.list_sessions(request._request)})
+            user_id, scope = _validate_user_token(request, return_scope=True)
+            _set_chat_owner(request._request, user_id, scope.workspace_id if scope else None)
+            return Response(chat_memory.list_sessions(request._request, request.query_params.get("page", 1)))
         except ChatbotError as exc:
             return _error_response(exc)
 
@@ -218,8 +215,8 @@ class ChatDetailView(APIView):
 
     def get(self, request, session_id):
         try:
-            user_id = _validate_user_token(request)
-            _set_chat_owner(request._request, user_id)
+            user_id, scope = _validate_user_token(request, return_scope=True)
+            _set_chat_owner(request._request, user_id, scope.workspace_id if scope else None)
             session = chat_memory.get_session(request._request, session_id)
             if session is None:
                 return Response({"error": "Chat not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -242,8 +239,8 @@ class ChatRenameView(APIView):
         serializer.is_valid(raise_exception=True)
         title = serializer.validated_data["title"]
         try:
-            user_id = _validate_user_token(request)
-            _set_chat_owner(request._request, user_id)
+            user_id, scope = _validate_user_token(request, return_scope=True)
+            _set_chat_owner(request._request, user_id, scope.workspace_id if scope else None)
             if not chat_memory.rename_session(request._request, session_id, title):
                 return Response({"error": "Chat not found."}, status=status.HTTP_404_NOT_FOUND)
             return Response({"success": True, "title": title})
@@ -256,8 +253,8 @@ class ChatDeleteView(APIView):
 
     def delete(self, request, session_id):
         try:
-            user_id = _validate_user_token(request)
-            _set_chat_owner(request._request, user_id)
+            user_id, scope = _validate_user_token(request, return_scope=True)
+            _set_chat_owner(request._request, user_id, scope.workspace_id if scope else None)
             chat_memory.delete_session(request._request, session_id)
             return Response({"success": True})
         except ChatbotError as exc:

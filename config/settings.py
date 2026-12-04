@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import dj_database_url
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -49,6 +50,11 @@ _GEMINI = LLM_PROVIDER == "gemini"
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-only-insecure-key-change-me")
 CHAT_JWT_SECRET = os.getenv("JWT_SECRET", "")
 DEBUG = _bool("DJANGO_DEBUG", not bool(os.getenv("RENDER")))
+if not DEBUG:
+    if SECRET_KEY == "dev-only-insecure-key-change-me":
+        raise ImproperlyConfigured("DJANGO_SECRET_KEY must be set to a unique secret when DEBUG is disabled.")
+    if not CHAT_JWT_SECRET:
+        raise ImproperlyConfigured("JWT_SECRET must be set when DEBUG is disabled.")
 ALLOWED_HOSTS = _list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,.onrender.com")
 _render_host = os.getenv("RENDER_EXTERNAL_HOSTNAME")
 if _render_host and _render_host not in ALLOWED_HOSTS:
@@ -56,7 +62,7 @@ if _render_host and _render_host not in ALLOWED_HOSTS:
 
 CSRF_TRUSTED_ORIGINS = _list(
     "DJANGO_CSRF_TRUSTED_ORIGINS",
-    "http://localhost,http://127.0.0.1,http://localhost:3000,http://127.0.0.1:3000,https://*.onrender.com",
+    "http://localhost,http://127.0.0.1,http://localhost:3000,http://127.0.0.1:3000,https://chatbot-frontend-1gbi.onrender.com",
 )
 if _render_host:
     CSRF_TRUSTED_ORIGINS.append(f"https://{_render_host}")
@@ -90,12 +96,18 @@ MIDDLEWARE = [
 ]
 
 SESSION_COOKIE_HTTPONLY = True
-SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_SAMESITE = "None" if not DEBUG else "Lax"
 SESSION_COOKIE_SECURE = not DEBUG
 SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
 CSRF_COOKIE_SAMESITE = "None" if not DEBUG else "Lax"
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_AGE = 60 * 60 * 12
+CACHE_URL = os.getenv("CACHE_URL", "").strip()
+if CACHE_URL:
+    CACHES = {"default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": CACHE_URL,
+    }}
 CORS_ALLOWED_ORIGINS = _list(
     "DJANGO_CORS_ALLOWED_ORIGINS",
     "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,https://chatbot-frontend-1gbi.onrender.com",
@@ -104,11 +116,8 @@ CORS_ALLOW_CREDENTIALS = True
 CORS_URLS_REGEX = r"^.*$"
 # Secure default: only allow origins from CORS_ALLOWED_ORIGINS / CORS_ALLOWED_ORIGIN_REGEXES.
 # Set CORS_ALLOW_ALL_ORIGINS=true only for quick local experiments (never in production).
-CORS_ALLOW_ALL_ORIGINS = _bool("CORS_ALLOW_ALL_ORIGINS", False)
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https:\/\/.*\.onrender\.com$",
-    r"^http:\/\/localhost:\d+$",
-]
+CORS_ALLOW_ALL_ORIGINS = DEBUG and _bool("CORS_ALLOW_ALL_ORIGINS", False)
+CORS_ALLOWED_ORIGIN_REGEXES = [r"^http:\/\/localhost:\d+$"] if DEBUG else []
 CORS_ALLOW_METHODS = [
     "DELETE",
     "GET",
@@ -138,6 +147,14 @@ REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "EXCEPTION_HANDLER": "rag.api_errors.exception_handler",
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rag.throttles.ChatAnonRateThrottle",
+        "rag.throttles.ChatUserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": os.getenv("API_ANON_RATE", "60/min"),
+        "user": os.getenv("API_USER_RATE", "120/min"),
+    },
 }
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
@@ -161,6 +178,11 @@ DATABASES = {
         conn_max_age=600,
     )
 }
+if not DEBUG and _bool("DJANGO_REQUIRE_PERSISTENT_DB", True) and \
+        DATABASES["default"]["ENGINE"].endswith("sqlite3"):
+    raise ImproperlyConfigured(
+        "Production chat history requires a persistent database. Configure DATABASE_URL; SQLite is local-only."
+    )
 
 STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
@@ -425,6 +447,9 @@ LLM_TEMPERATURE = _float("LLM_TEMPERATURE", 0.0) if not _GEMINI else None
 LLM_MAX_TOKENS_PARAM = os.getenv("LLM_MAX_TOKENS_PARAM", "max_tokens" if _GEMINI else "max_completion_tokens")
 LLM_MAX_TOKENS = _int("LLM_MAX_TOKENS", 1500)
 LLM_TIMEOUT = _int("LLM_TIMEOUT", 60)
+LLM_TOTAL_TIMEOUT = max(1, _int("LLM_TOTAL_TIMEOUT", 100))
+LLM_MAX_CONCURRENCY = max(1, _int("LLM_MAX_CONCURRENCY", 8))
+LLM_QUEUE_TIMEOUT = max(0, _int("LLM_QUEUE_TIMEOUT", 5))
 
 
 # Speed: reasoning models (gpt-oss) "think" before answering. LLM_REASONING_EFFORT=low makes them much faster.
@@ -465,7 +490,9 @@ LLM_FALLBACK_TIMEOUT = _int("LLM_FALLBACK_TIMEOUT", LLM_TIMEOUT)
 CACHE_TTL_SECONDS = _int("CACHE_TTL_SECONDS", 0)   # 0 disables the answer cache
 # CACHE_TTL_SECONDS = _int("CACHE_TTL_SECONDS", 600) 
 CACHE_MAX_ENTRIES = _int("CACHE_MAX_ENTRIES", 500)
-MEM0_ENABLED = _bool("MEM0_ENABLED", True)
+MEM0_TEMPORARILY_DISABLED = _bool("MEM0_TEMPORARILY_DISABLED", True)
+MEM0_ENABLED = _bool("MEM0_ENABLED", False) and not MEM0_TEMPORARILY_DISABLED
+CHAT_CONTEXT_ENABLED = _bool("CHAT_CONTEXT_ENABLED", False)
 MEM0_API_KEY = os.getenv("MEM0_API_KEY", "").strip()
 WARMUP_ON_START = _bool("WARMUP_ON_START", True)
 

@@ -17,8 +17,7 @@ A background job runner lets POST /api/ingest/ start it without blocking the web
 import logging
 import threading
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import timedelta
 
 from django.conf import settings
 
@@ -213,37 +212,118 @@ def run_ingestion(collections=None, full=False, max_docs=0, batch_size=None, log
 
 
 # ------------------------------------------------------- background job runner
-_job_lock = threading.Lock()
-_current = None
+_STALE_JOB_SECONDS = 15 * 60
+_launch_lock = threading.Lock()
+_launching = set()
+
+
+def _serialize_job(job):
+    return {
+        "id": job.pk,
+        "state": job.state,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+        "log": list(job.log or []),
+        "summary": job.summary,
+        "error": job.error or None,
+    }
+
+
+def _launch_job(job_id):
+    with _launch_lock:
+        if job_id in _launching:
+            return
+        _launching.add(job_id)
+
+    def run():
+        try:
+            _run_job(job_id)
+        finally:
+            with _launch_lock:
+                _launching.discard(job_id)
+
+    threading.Thread(target=run, daemon=True, name=f"ingest-{job_id[:8]}").start()
+
+
+def _run_job(job_id):
+    """Claim and execute a queued durable job; a second worker cannot claim it."""
+    from django.utils import timezone as django_timezone
+    from ..models import IngestionJob
+
+    now = django_timezone.now()
+    claimed = IngestionJob.objects.filter(pk=job_id, state="queued").update(
+        state="running", started_at=now, updated_at=now, error="")
+    if not claimed:
+        return
+    job = IngestionJob.objects.get(pk=job_id)
+    options = job.options or {}
+
+    def log(message):
+        current = IngestionJob.objects.filter(pk=job_id, state="running").first()
+        if current is None:
+            return
+        current.log = (list(current.log or []) + [str(message)])[-50:]
+        current.updated_at = django_timezone.now()
+        current.save(update_fields=["log", "updated_at"])
+        logger.info("[ingest %s] %s", job_id[:8], message)
+
+    try:
+        summary = run_ingestion(
+            options.get("collections"), bool(options.get("full")),
+            int(options.get("max_docs") or 0), log=log)
+        IngestionJob.objects.filter(pk=job_id, state="running").update(
+            state="finished", active=False, summary=summary, finished_at=django_timezone.now(),
+            updated_at=django_timezone.now())
+    except ChatbotError as exc:
+        IngestionJob.objects.filter(pk=job_id, state="running").update(
+            state="failed", active=False, error=exc.message, finished_at=django_timezone.now(),
+            updated_at=django_timezone.now())
+    except Exception:
+        logger.exception("Ingestion job %s crashed", job_id[:8])
+        IngestionJob.objects.filter(pk=job_id, state="running").update(
+            state="failed", active=False, error="Unexpected error. See the server log.",
+            finished_at=django_timezone.now(), updated_at=django_timezone.now())
 
 
 def start_job(collections=None, full=False, max_docs=0) -> dict:
-    global _current
-    with _job_lock:
-        if _current and _current["state"] == "running":
-            raise IngestionBusyError()
-        job = {"id": uuid.uuid4().hex[:8], "state": "running", "started_at": datetime.now(timezone.utc).isoformat(),
-               "finished_at": None, "log": [], "summary": None, "error": None}
-        _current = job
+    from django.db import IntegrityError, transaction
+    from ..models import IngestionJob
 
-    def log(message):
-        job["log"] = (job["log"] + [message])[-50:]
-        logger.info("[ingest %s] %s", job["id"], message)
-
-    def worker():
-        try:
-            job["summary"] = run_ingestion(collections, full, max_docs, log=log)
-            job["state"] = "finished"
-        except ChatbotError as exc:
-            job["state"], job["error"] = "failed", exc.message
-        except Exception:
-            logger.exception("Ingestion job crashed")
-            job["state"], job["error"] = "failed", "Unexpected error. See the server log."
-        job["finished_at"] = datetime.now(timezone.utc).isoformat()
-
-    threading.Thread(target=worker, daemon=True, name=f"ingest-{job['id']}").start()
-    return dict(job)
+    active_job = IngestionJob.objects.filter(active=True).first()
+    if active_job:
+        if active_job.state == "running":
+            job_status()  # Recover only if its worker lease has expired.
+        raise IngestionBusyError()
+    options = {"collections": list(collections) if collections else None,
+               "full": bool(full), "max_docs": max(0, int(max_docs or 0))}
+    try:
+        with transaction.atomic():
+            job = IngestionJob.objects.create(state="queued", active=True, options=options)
+    except IntegrityError as exc:
+        raise IngestionBusyError() from exc
+    _launch_job(job.pk)
+    return _serialize_job(job)
 
 
 def job_status() -> dict:
-    return dict(_current) if _current else {"state": "idle"}
+    from django.utils import timezone as django_timezone
+    from ..models import IngestionJob
+
+    job = IngestionJob.objects.filter(active=True).first()
+    if job is None:
+        job = IngestionJob.objects.first()
+        return _serialize_job(job) if job else {"state": "idle"}
+
+    if job.state == "running":
+        stale_before = django_timezone.now() - timedelta(
+            seconds=max(60, int(getattr(settings, "INGESTION_JOB_STALE_SECONDS", _STALE_JOB_SECONDS))))
+        recovered = IngestionJob.objects.filter(pk=job.pk, state="running",
+                                                updated_at__lt=stale_before).update(
+            state="queued", started_at=None, error="Previous worker stopped; resuming ingestion.",
+            updated_at=django_timezone.now())
+        if recovered:
+            job.refresh_from_db()
+    if job.state == "queued":
+        _launch_job(job.pk)
+        job.refresh_from_db()
+    return _serialize_job(job)

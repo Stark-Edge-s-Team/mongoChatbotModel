@@ -183,18 +183,18 @@ def resolve_scope(user_id: str | None, email: str | None = None,
         except Exception:
             user_company = None
 
-    # Optional workspace scoping: validate the requested workspace and, for
-    # non-admins, verify membership (or that it is their active workspace).
+    # Every account request must resolve to one tenant. Prefer the explicit
+    # workspace, then the account's verified active workspace. Never interpret
+    # a missing workspace as permission to search every tenant.
+    workspace_id = workspace_id or last_workspace
+    if not workspace_id:
+        raise AuthorizationError("Select a workspace before accessing company data.")
     if workspace_id is not None:
         workspace_id = _validate_workspace(mongo_service.get_db(), workspace_id)
         if not is_admin:
             _verify_workspace_membership(mongo_service.get_db(), user, workspace_id)
 
     if is_admin:
-        if workspace_id is None:
-            return AccessScope(user_id, True, None, f"{user_id}:admin:all", f"{user_id}:account",
-                               user_name=user_name, user_email=user_email, user_role=user_role,
-                               user_company=user_company)
         ids = _workspace_scoped_ids(workspace_id)
         return AccessScope(
             user_id, True, ids, f"{user_id}:admin:ws:{hashlib.sha256(workspace_id.encode('utf-8')).hexdigest()[:16]}",

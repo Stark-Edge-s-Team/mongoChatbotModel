@@ -3,7 +3,7 @@ import threading
 import time
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 
 from ..anonymous import get_owner, owner_session_qs
 from ..models import ChatMessage, ChatSession
@@ -11,6 +11,7 @@ from ..models import ChatMessage, ChatSession
 MAX_TURNS = 20
 MAX_SESSIONS = 5000
 SESSION_TTL_SECONDS = 3600
+SESSION_PAGE_SIZE = 100
 
 _lock = threading.Lock()
 _sessions = OrderedDict()
@@ -100,18 +101,30 @@ def rename(session_id, title, owner_id=None):
         return True
 
 
-def list_sessions(request):
-    qs = owner_session_qs(request, ChatSession.objects.all())
-    return [
+def list_sessions(request, page=1):
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+    start = (page - 1) * SESSION_PAGE_SIZE
+    qs = owner_session_qs(request, ChatSession.objects.all()).annotate(
+        message_count=Count("messages")
+    ).order_by("-updated_at", "id")
+    rows = list(qs[start:start + SESSION_PAGE_SIZE + 1])
+    has_more = len(rows) > SESSION_PAGE_SIZE
+    return {
+        "sessions": [
         {
             "session_id": str(session.id),
             "title": session.title,
             "created_at": session.created_at.isoformat(),
             "updated_at": session.updated_at.isoformat(),
-            "message_count": session.messages.count(),
+            "message_count": session.message_count,
         }
-        for session in qs
-    ]
+            for session in rows[:SESSION_PAGE_SIZE]
+        ],
+        "next_page": page + 1 if has_more else None,
+    }
 
 
 def get_session(request, session_id):
@@ -140,7 +153,9 @@ def get_messages(session):
 def get_history_state(session):
     if session is None:
         return {"turns": [], "offset": 0}
-    messages = list(session.messages.order_by("created_at", "id"))
+    total_turns = session.messages.filter(role=ChatMessage.ROLE_USER).count()
+    messages = list(session.messages.order_by("-created_at", "-id")[:MAX_TURNS * 2])
+    messages.reverse()
     history = []
     for index in range(0, len(messages) - 1, 2):
         user_message, bot_message = messages[index:index + 2]
@@ -150,7 +165,7 @@ def get_history_state(session):
                 "answer": bot_message.content,
                 "sources": bot_message.sources or [],
             })
-    offset = max(len(history) - MAX_TURNS, 0)
+    offset = max(total_turns - MAX_TURNS, 0)
     return {"turns": history[-MAX_TURNS:], "offset": offset}
 
 
@@ -167,17 +182,18 @@ def append_message(session, role, content, sources=None):
     )
 
 
-def create_session(request, title="New chat", session_id=None):
+def create_session(request, title="New chat", session_id=None, workspace_id=None):
     user, anon_key = get_owner(request)
     return ChatSession.objects.create(
         pk=session_id,
         user=user,
         anon_key=anon_key,
         title=title,
+        workspace_id=workspace_id,
     )
 
 
-def save_exchange(request, session, question, answer, sources=None, session_id=None, edit_index=None):
+def save_exchange(request, session, question, answer, sources=None, session_id=None, edit_index=None, workspace_id=None):
     with transaction.atomic():
         if session is None:
             if edit_index is not None:
@@ -186,6 +202,7 @@ def save_exchange(request, session, question, answer, sources=None, session_id=N
                 request,
                 title=question[:200] or "New chat",
                 session_id=session_id,
+                workspace_id=workspace_id,
             )
         else:
             session = ChatSession.objects.select_for_update().get(pk=session.pk)

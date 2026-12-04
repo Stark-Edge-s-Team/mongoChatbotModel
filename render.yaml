@@ -10,6 +10,12 @@ services:
         value: "false"
       - key: DJANGO_SECRET_KEY
         generateValue: true
+      - key: JWT_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DJANGO_REQUIRE_PERSISTENT_DB
+        value: "true"
       - key: MONGO_URI
         sync: false
       - key: MONGO_DATABASE
@@ -25,6 +31,6 @@ services:
       - key: INGEST_TOKEN
         generateValue: true
       - key: MEM0_ENABLED
-        value: "true"
+        value: "false"
       - key: MEM0_API_KEY
         sync: false

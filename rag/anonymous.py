@@ -18,5 +18,13 @@ def owner_session_qs(request, queryset):
     """Filter a ChatSession queryset to the current owner."""
     user, anon_key = get_owner(request)
     if user is not None:
-        return queryset.filter(user=user)
-    return queryset.filter(user__isnull=True, anon_key=anon_key)
+        scoped = queryset.filter(user=user)
+        workspace_id = getattr(request, "chat_workspace_id", None)
+        if workspace_id:
+            scoped = scoped.filter(workspace_id=workspace_id)
+        return scoped
+    scoped = queryset.filter(user__isnull=True, anon_key=anon_key)
+    workspace_id = getattr(request, "chat_workspace_id", None)
+    if workspace_id and str(anon_key).startswith("account:"):
+        scoped = scoped.filter(workspace_id=workspace_id)
+    return scoped

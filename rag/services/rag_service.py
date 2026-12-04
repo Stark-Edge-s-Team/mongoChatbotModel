@@ -16,7 +16,8 @@ from urllib.parse import urlparse
 from django.conf import settings
 
 from . import (action_guard, cache_service, embedding_service, embedding_store, llm_service, retrieval,
-               chat_memory, mem0_memory, mongo_service, structured_query, vector_index, query_correction, authorization_service)
+               chat_memory, mem0_memory, mongo_service, structured_query, vector_index, query_correction,
+               authorization_service, policy_service)
 from .exceptions import AuthorizationError, ChatbotError, InvalidRequestError, LLMError
 from .llm_service import NOT_FOUND_ANSWER
 from .structured_query import _sanitize_ids, _HEX24_STANDALONE
@@ -896,6 +897,12 @@ def ask(
     scope = resolved_scope or authorization_service.resolve_scope(user_id, email=email, workspace_id=workspace_id)
     chat_owner_id = scope.chat_owner_id
 
+    # Keep saved chat transcripts available to the UI, but do not use prior turns
+    # to interpret a new request while contextual memory is disabled.
+    if not settings.CHAT_CONTEXT_ENABLED:
+        history = []
+        edit_index = None
+
     # Self-identity questions are about the current account only, not another user's data,
     # so answer them before the mentions-another-user guard.
     self_identity = check_self_identity(question, scope)
@@ -948,7 +955,10 @@ def ask(
             )
         history = history[:edit_index - history_offset]
     history = _ground_history(history)
-    memory_context = mem0_memory.search(question, scope.chat_owner_id, scope.workspace_id)
+    memory_context = (
+        mem0_memory.search(question, scope.chat_owner_id, scope.workspace_id)
+        if settings.MEM0_ENABLED else ""
+    )
 
     selected_person = _person_selected_from_history(question, history)
     if selected_person:
@@ -1005,6 +1015,22 @@ def ask(
     query_text = query_correction.normalize_query(question)
     query_text = query_correction.correct_query(strip_greeting(query_text))
     query_text = structured_query.normalize_role_lookup_question(query_text)
+
+    # Company leave-policy questions are answered deterministically from the
+    # official documents in knowledge/policies, so the answer is grounded in the
+    # source text and never invented. "combined" questions also fold in the
+    # caller's own leave records. Pure record questions return None here and fall
+    # through to the existing structured pipeline below.
+    policy_result = policy_service.answer(query_text, scope=scope, history=history)
+    if policy_result is not None:
+        policy_result = dict(policy_result)
+        policy_result["question"] = question
+        policy_result["cached"] = False
+        policy_result.setdefault("timings_ms", {})
+        _remember(session_id, question, policy_result, edit_index, chat_owner_id,
+                  workspace_id=scope.workspace_id)
+        return policy_result
+
     top_k = top_k or settings.TOP_K
     list_mode = bool(settings.LIST_TOP_K) and is_list_question(query_text)
     if list_mode:
@@ -1107,10 +1133,10 @@ def ask(
     # Logged-time / timesheet questions always read only nested `loggedTime` entries on
     # 'cards' and return every entry without LLM truncation. Privacy is enforced inside
     # _logged_time_answer: a non-admin account only ever sees its own logged time.
-    logged_time_question = (
+    logged_time_question = (not structured_query.is_attendance_work_hours_question(query_text, history) and (
         structured_query.is_logged_time_question(query_text)
         or structured_query.is_logged_time_followup(query_text, history)
-    )
+    ))
     # Prevent guest users (non‑admin) from accessing any logged‑time data.
     if logged_time_question and not scope.is_admin and scope.user_id.startswith("guest:"):
         raise AuthorizationError("Guest users are not permitted to view logged‑time information.")
@@ -1129,7 +1155,8 @@ def ask(
             return result
 
     # Attendance questions query the canonical 'attendancedays' collection directly for zero-hallucination presence/punctuality/WFH data.
-    attendance_question = bool(structured_query._ATTENDANCE_PATTERN.search(query_text))
+    attendance_question = bool(structured_query._ATTENDANCE_PATTERN.search(query_text)
+                               or structured_query.is_attendance_work_hours_question(query_text, history))
     if attendance_question and not scope.is_admin and scope.user_id.startswith("guest:"):
         raise AuthorizationError("Guest users are not permitted to view attendance information.")
     if attendance_question:

@@ -38,7 +38,7 @@ def search(question, identity, workspace_id=None):
         for item in memories[:5]:
             text = str(item.get("memory", "")).strip()
             if text:
-                items.append(f"- {text}")
+                items.append(text)
         return "\n".join(items)[:2000]
     except Exception as exc:
         logger.warning("Mem0 memory search failed (%s).", type(exc).__name__)
@@ -52,8 +52,9 @@ def add(question, answer, identity, workspace_id=None):
         if client is not None and identity:
             messages = [
                 {"role": "user", "content": question},
-                {"role": "assistant", "content": str(answer)[:1500]},
             ]
+            if answer:
+                messages.append({"role": "assistant", "content": str(answer)[:1500]})
             client.add(messages, user_id=_user_id(identity, workspace_id))
     except Exception as exc:
         logger.warning("Mem0 memory write failed (%s).", type(exc).__name__)

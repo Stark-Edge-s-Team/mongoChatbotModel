@@ -2,6 +2,11 @@ import uuid
 from django.conf import settings
 from django.db import models
 
+
+def _ingestion_job_id():
+    return uuid.uuid4().hex
+
+
 class ChatSession(models.Model):
     """A conversation thread. One per 'new chat'."""
     id = models.CharField(primary_key=True, default=uuid.uuid4, max_length=64, editable=False)
@@ -11,6 +16,7 @@ class ChatSession(models.Model):
     )
     anon_key = models.CharField(max_length=64, blank=True, db_index=True)  # anonymous session key
     title = models.CharField(max_length=200, default="New chat")
+    workspace_id = models.CharField(max_length=255, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -31,6 +37,33 @@ class ChatMessage(models.Model):
 
     class Meta:
         ordering = ("created_at",)
+
+
+class IngestionJob(models.Model):
+    """Durable state for the single active ingestion run across web workers."""
+    STATE_CHOICES = [
+        ("queued", "Queued"), ("running", "Running"),
+        ("finished", "Finished"), ("failed", "Failed"),
+    ]
+
+    id = models.CharField(primary_key=True, default=_ingestion_job_id, max_length=32, editable=False)
+    state = models.CharField(max_length=12, choices=STATE_CHOICES, default="queued", db_index=True)
+    active = models.BooleanField(default=True)
+    options = models.JSONField(default=dict)
+    log = models.JSONField(default=list, blank=True)
+    summary = models.JSONField(null=True, blank=True)
+    error = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=["active"], condition=models.Q(active=True),
+                                    name="rag_single_active_ingestion_job"),
+        ]
 
 
 

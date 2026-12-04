@@ -27,6 +27,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.utils import timezone
 
@@ -463,6 +464,20 @@ def _ids_by_name(target: str, value: str) -> list:
                         break
     _name_ids.set(key, ids)
     return ids
+
+
+def _users_named_in_workspace(name: str, workspace_id, db):
+    """Resolve every matching user inside the active workspace, preserving ambiguity."""
+    candidate_ids = {str(value) for value in _ids_by_name("users", name)}
+    if not candidate_ids:
+        return []
+    query = _and_merge(
+        _workspace_filter("users", workspace_id, db),
+        {"_id": {"$in": _id_variants(candidate_ids)}},
+    )
+    return list(db["users"].find(query, {
+        "name": 1, "fullName": 1, "firstName": 1, "lastName": 1, "email": 1, "role": 1,
+    }).limit(20))
 
 
 def _condition(info: dict, fname: str, op: str, value, notes: list):
@@ -2079,9 +2094,9 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
 
 
 _LOGGED_TIME_PATTERN = re.compile(
-    r"\b(?:logged[\s_-]*time|time[\s_-]*logged|timesheets?|time[\s_-]*(?:logs?|entries|tracking|tracked|spent)|"
+    r"\b(?:how\s+many\s+hrs|logged[\s_-]*time|time[\s_-]*logged|timesheets?|time[\s_-]*(?:logs?|entries|tracking|tracked|spent)|"
     r"work[\s_-]*logs?|hours?[\s_-]*(?:logged|worked|tracked|spent|billable)|"
-    r"(?:logged|worked|tracked|spent)[\s_-]*hours?|billed[\s_-]*time|billable[\s_-]*hours|"
+    r"(?:logged|worked|tracked|spent)[\s_-]*(?:hours?|hrs)|billed[\s_-]*time|billable[\s_-]*hours|"
     r"(?:time[\s_-]*log|time[\s_-]*logs|time[\s_-]*entry|time[\s_-]*entries)|"
     r"(?:how\s+(?:much|many)\s+time|time\s+(?:did\s+)?\w+\s+(?:spend|spent)|(?:spend|spent)\s+.*?\btime|how\s+long\s+(?:did\s+)?\w+\s+(?:work|spend))|"
     r"(?:ghante|ghanta)[\s_-]*(?:logged|worked|spent)?)\b",
@@ -2212,12 +2227,37 @@ _EXTRACT_DATE_PATTERN = re.compile(
 )
 
 
-def _extract_date_from_question(text: str, anchor=None):
+def _workspace_now(workspace_id=None, db=None):
+    """Return a naive local wall time in the selected workspace timezone."""
+    now = timezone.now()
+    if workspace_id:
+        try:
+            db = mongo_service.get_db() if db is None else db
+            workspace = db["workspaces"].find_one(
+                {"_id": {"$in": _id_variants([str(workspace_id)])}}, {"timezone": 1})
+            if workspace and workspace.get("timezone"):
+                try:
+                    now = now.astimezone(ZoneInfo(str(workspace["timezone"])))
+                except (ZoneInfoNotFoundError, ValueError, TypeError):
+                    logger.warning("Invalid workspace timezone %r; using Django timezone", workspace.get("timezone"))
+                    now = timezone.localtime(now)
+            else:
+                now = timezone.localtime(now)
+        except Exception:
+            logger.warning("Could not load workspace timezone; using Django timezone", exc_info=True)
+            now = timezone.localtime(now)
+    else:
+        now = timezone.localtime(now)
+    return now.replace(tzinfo=None)
+
+
+def _extract_date_from_question(text: str, anchor=None, workspace_id=None):
     """Extract (year, month, day) from question text if present (supports relative dates)."""
     if not text:
         return None
     from datetime import datetime, timedelta
-    anchor = anchor or datetime.now()
+    anchor = anchor or _workspace_now(workspace_id)
+    anchor = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
 
     # Relative date expressions
     if re.search(r"\b(?:day\s+before\s+yesterday|parso)\b", text, re.IGNORECASE):
@@ -2296,7 +2336,7 @@ def _coerce_entry_dt(d_val):
     return None
 
 
-def _extract_period(text: str, anchor=None) -> dict | None:
+def _extract_period(text: str, anchor=None, workspace_id=None) -> dict | None:
     """Resolve the time scope of a question -> period descriptor, or None when unscoped.
 
     Returned shape: {"kind": "day" | "month" | "year" | "week", "year", "month", "day", "start", "end"}
@@ -2308,9 +2348,10 @@ def _extract_period(text: str, anchor=None) -> dict | None:
     text = " ".join((text or "").split())
     if not text:
         return None
-    anchor = anchor or datetime.now()
+    anchor = anchor or _workspace_now(workspace_id)
+    anchor = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    exact = _extract_date_from_question(text, anchor=anchor)
+    exact = _extract_date_from_question(text, anchor=anchor, workspace_id=workspace_id)
     if exact and exact[2] is not None:
         year = exact[0] or anchor.year
         month = exact[1] or 1
@@ -2335,6 +2376,42 @@ def _extract_period(text: str, anchor=None) -> dict | None:
             end = start.replace(year=anchor.year + 1) - timedelta(days=1)
             return {"kind": "year", "year": start.year, "month": None, "day": None,
                     "start": start, "end": end}
+
+    # Explicit relative periods must be resolved before looking for a bare month
+    # or year. Otherwise "last week" silently becomes an unfiltered query.
+    relative = re.search(r"\b(last|previous|prior|past)\s+(week|month|quarter|year)\b", text, re.IGNORECASE)
+    this_quarter = re.search(r"\bthis\s+quarter\b", text, re.IGNORECASE)
+    if relative or this_quarter:
+        unit = relative.group(2).lower() if relative else "quarter"
+        offset = 1 if relative else 0
+        if unit == "week":
+            start = anchor - timedelta(days=anchor.weekday() + 7 * offset)
+            end = start + timedelta(days=6)
+            return {"kind": "week", "year": start.year, "month": start.month, "day": start.day,
+                    "start": start, "end": end}
+        if unit == "month":
+            current = anchor.replace(day=1)
+            if offset:
+                current -= timedelta(days=1)
+                current = current.replace(day=1)
+            end = (current + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+            return {"kind": "month", "year": current.year, "month": current.month, "day": None,
+                    "start": current, "end": end}
+        if unit == "quarter":
+            quarter_month = ((anchor.month - 1) // 3) * 3 + 1
+            start = anchor.replace(month=quarter_month, day=1)
+            if offset:
+                start -= timedelta(days=1)
+                start = start.replace(month=((start.month - 1) // 3) * 3 + 1, day=1)
+            end = (start.replace(day=1) + timedelta(days=95)).replace(day=1) - timedelta(days=1)
+            return {"kind": "quarter", "year": start.year, "month": start.month, "day": None,
+                    "start": start, "end": end}
+        start = anchor.replace(month=1, day=1)
+        if offset:
+            start = start.replace(year=start.year - 1)
+        end = start.replace(month=12, day=31, hour=23, minute=59, second=59)
+        return {"kind": "year", "year": start.year, "month": None, "day": None,
+                "start": start, "end": end}
 
     m_month = _BARE_MONTH_PATTERN.search(text)
     if m_month:
@@ -2381,6 +2458,9 @@ def _entry_in_period(d_val, period) -> bool:
             return False
         year = period.get("year")
         return year is None or e.year == year
+    if kind == "quarter":
+        e = _coerce_entry_dt(d_val)
+        return bool(e and period.get("start") <= e <= period.get("end"))
     if kind == "week":
         e = _coerce_entry_dt(d_val)
         if not e:
@@ -2405,6 +2485,8 @@ def _period_label(period) -> str | None:
         return f"{year}-{month:02d}" if year else f"{month:02d}"
     if kind == "year":
         return str(period.get("year"))
+    if kind == "quarter":
+        return f"Q{((period.get('month') or 1) - 1) // 3 + 1} {period.get('year')}"
     if kind == "day":
         year, month, day = period.get("year"), period.get("month"), period.get("day")
         if not month or not day:
@@ -2495,7 +2577,7 @@ def _clean_person(raw: str) -> str | None:
 
 def _logged_time_person_candidate(question: str):
     patterns = (
-        r"\b(?:how\s+(?:much|many)\s+time|time|hours?)\s+(?:did\s+)?(?!sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:spend|spent|worked|working|log|logged)\b",
+        r"\b(?:how\s+(?:much|many)\s+time|time|hours?|hrs?)\s+(?:did\s+)?(?!sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:spend|spent|worked|working|log|logged)\b",
         r"\b(?:spend|spent|worked|working|logged)\s+(?:by\s+)?(?!time\b|hours?\b|minutes?\b|days?\b|sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\b",
         r"(?:^|\b(?:in|on|across|me|mein)\s+.*?|\b(?:user|member|employee)\s+)\b(?!sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})(?:['']s\s+ka|['']s|ka|ki|ke|ko|se)?\s+(?:all\s+|total\s+)?" + f"(?:{_SUPERLATIVE_REGEX}\\s+)?" + _LOGGED_TIME_REGEX + r"\b",
         r"\b(?!sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})(?:['']s\s+ka|['']s|ka|ki|ke|ko|se)\s+(?:all\s+|total\s+)?" + f"(?:{_SUPERLATIVE_REGEX}\\s+)?" + _LOGGED_TIME_REGEX + r"\b",
@@ -2525,6 +2607,11 @@ def _logged_time_person_candidate(question: str):
             try:
                 db = mongo_service.get_db()
                 if db["boards"].find_one({"name": {"$regex": f"^{re.escape(candidate)}$", "$options": "i"}}):
+                    continue
+                # A board label may be a near miss when the loose person parser
+                # trims or misspells a trailing token. Do not treat a board
+                # prefix as an employee name.
+                if db["boards"].find_one({"name": {"$regex": f"^{re.escape(candidate)}", "$options": "i"}}):
                     continue
             except Exception:
                 pass
@@ -2700,6 +2787,43 @@ _ATTENDANCE_PATTERN = re.compile(
     r"\b(?:attendance|present|presence|absent|absence|check-?in|punched?\s+in|punch-?in|check-?out|punched?\s+out|punch-?out|late|on\s+time|punctual|punctuality|wfh|work\s+from\s+home|working\s+from\s+home|office\s+hours|work\s+mode)\b",
     re.IGNORECASE,
 )
+_ATTENDANCE_WORK_HOURS_PATTERN = re.compile(
+    r"\b(?:work(?:ed|ing)?\s+hours?|hours?\s+(?:worked|of\s+work)|hrs?\s+(?:i\s+)?worked|"
+    r"how\s+(?:much|many)\s+(?:time|hours?|hrs?)\b.*\b(?:work|put\s+in)|"
+    r"(?:employees?|staff|people)\s+who\s+worked|work(?:ed|ing)?\s+(?:the\s+)?(?:least|most))\b",
+    re.IGNORECASE,
+)
+
+
+_ATTENDANCE_PERIOD_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:what|how)\s+about|and|same\s+for)?\s*(?:this|last|previous|prior|past)\s+(?:week|month|quarter|year)[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _direct_attendance_work_hours_question(question: str) -> bool:
+    """Distinguish daily attendance work totals from task logged-time entries."""
+    text = question or ""
+    if re.search(r"\b(?:logged\s*time|timesheet|task|card)\b", text, re.IGNORECASE):
+        return False
+    return bool(_ATTENDANCE_WORK_HOURS_PATTERN.search(text))
+
+
+def is_attendance_work_hours_question(question: str, history: list = None) -> bool:
+    if _direct_attendance_work_hours_question(question):
+        return True
+    if not _ATTENDANCE_PERIOD_FOLLOWUP.fullmatch(question or ""):
+        return False
+    return any(_direct_attendance_work_hours_question(turn.get("question", ""))
+               for turn in (history or []) if isinstance(turn, dict))
+
+
+def _work_hours_history_is_personal(history: list = None) -> bool:
+    return any(
+        _direct_attendance_work_hours_question(turn.get("question", ""))
+        and re.search(r"\b(?:my|mine|myself|i|me)\b", turn.get("question", ""), re.IGNORECASE)
+        for turn in (history or []) if isinstance(turn, dict)
+    )
 
 _ATTENDANCE_NAME_STOPS = {
     "attendance", "attendances", "present", "presence", "absent", "absence", "checkin", "checkout",
@@ -2736,15 +2860,16 @@ def _attendance_person_candidate(text: str) -> str | None:
     return None
 
 
-def _extract_attendance_date(text: str) -> str | None:
+def _extract_attendance_date(text: str, workspace_id=None) -> str | None:
     lower = text.lower()
+    now = _workspace_now(workspace_id)
     if re.search(r"\btoday\b", lower):
-        return timezone.now().strftime("%Y-%m-%d")
+        return now.strftime("%Y-%m-%d")
     if re.search(r"\byesterday\b", lower):
-        return (timezone.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        return (now - timedelta(days=1)).strftime("%Y-%m-%d")
     if m := re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text):
         return m.group(1)
-    dt = _extract_date_from_question(text)
+    dt = _extract_date_from_question(text, anchor=now, workspace_id=workspace_id)
     if dt:
         return dt.strftime("%Y-%m-%d")
     return None
@@ -2754,7 +2879,8 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
                        is_admin: bool = False, workspace_id: str = None, **kwargs):
     """Authoritative daily attendance queries from 'attendancedays'."""
     text = " ".join((question or "").split())
-    if not _ATTENDANCE_PATTERN.search(text):
+    work_hours_question = is_attendance_work_hours_question(text, history)
+    if not (_ATTENDANCE_PATTERN.search(text) or work_hours_question):
         return None
     # Skip pure task/project queries
     if re.search(r"\b(?:task\s+called|card\s+called|project\s+called|board\s+called)\b", text, re.IGNORECASE):
@@ -2763,16 +2889,32 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
     db = mongo_service.get_db()
     existing = set(db.list_collection_names())
     if "attendancedays" not in existing:
-        return None
+        return ExactResult(
+            collection="attendancedays", total=0, records=[], conditions="attendance summary unavailable",
+            complete=True, source="attendancedays", operation="aggregate" if work_hours_question else "list",
+            direct_answer=("Attendance work-hour data is unavailable in this workspace." if work_hours_question
+                           else "Attendance data is unavailable in this workspace."),
+            timings={"db": 0},
+        )
 
     started = time.perf_counter()
     is_team = bool(re.search(
-        r"\b(?:all\s+employees|everyone|everybody|team|who\s+(?:is|are|was|were)|list\s+(?:all\s+)?(?:employees?|members?)|anyone|anybody)\b",
+        r"\b(?:all\s+employees|everyone|everybody|team|who\s+(?:is|are|was|were)|list\s+(?:all\s+)?(?:employees?|members?)|(?:employees?|staff|people)\s+who|anyone|anybody)\b",
         text, re.IGNORECASE
     ))
     is_personal = bool(current_user_id and not is_team and (
         re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b", text, re.IGNORECASE)
+        or (work_hours_question and (re.search(r"\b(?:i|me)\b", text, re.IGNORECASE)
+                                     or _work_hours_history_is_personal(history)))
     ))
+
+    if work_hours_question and not is_admin and not is_personal:
+        return ExactResult(
+            collection="attendancedays", total=0, records=[], conditions="unauthorized team work-hour report",
+            complete=True, source="auth", operation="list",
+            direct_answer="You are not authorized to view other employees' work-hour reports.",
+            timings={"db": 0},
+        )
 
     target_ids = None
     target_person_name = None
@@ -2791,11 +2933,26 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
                             person_candidate = cand
                             break
         if person_candidate:
-            u_ids = _ids_by_name("users", person_candidate)
-            if u_ids:
-                target_ids = _id_variants(u_ids)
-                u_doc = db["users"].find_one({"_id": {"$in": target_ids}}, {"name": 1, "fullName": 1})
-                target_person_name = (u_doc or {}).get("name") or (u_doc or {}).get("fullName") or person_candidate
+            matches = _users_named_in_workspace(person_candidate, workspace_id, db)
+            if len(matches) > 1:
+                if not is_admin and any(str(user["_id"]) != str(current_user_id) for user in matches):
+                    return ExactResult(
+                        collection="attendancedays", total=0, records=[], conditions="unauthorized",
+                        complete=True, source="auth", operation="list",
+                        direct_answer="You are not authorized to view the attendance records of other team members.",
+                        timings={"db": 0},
+                    )
+                return _ambiguous_user_result(matches, person_candidate, started)
+            if not matches:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[], conditions=f"user={person_candidate}",
+                    complete=True, source="attendancedays", operation="list",
+                    direct_answer=f"No matching employee was found in this workspace for '{person_candidate}'.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+            u_doc = matches[0]
+            target_ids = _id_variants([u_doc["_id"]])
+            target_person_name = (u_doc.get("name") or u_doc.get("fullName") or person_candidate)
 
         # Privacy check: non-admins cannot query other individual users' attendance
         if target_ids and not is_admin and current_user_id:
@@ -2808,17 +2965,17 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
                     timings={"db": 0}
                 )
 
-    date_key = _extract_attendance_date(text)
-    period = _extract_period(text) if not date_key else None
+    date_key = _extract_attendance_date(text, workspace_id=workspace_id)
+    period = _extract_period(text, workspace_id=workspace_id) if not date_key else None
 
     # Default to today for aggregate questions (e.g. "who is absent", "who is present", "who is wfh")
     if not target_person_name and not date_key and not period:
-        date_key = datetime.now().strftime("%Y-%m-%d")
+        date_key = _workspace_now(workspace_id, db=db).strftime("%Y-%m-%d")
 
     # If single person and no date specified, default to today if asking "is X present/late"
     if target_person_name and not date_key and not period:
         if re.search(r"\b(?:is|are)\s+.*?\s+(?:present|absent|late|working)\b", text, re.IGNORECASE):
-            date_key = datetime.now().strftime("%Y-%m-%d")
+            date_key = _workspace_now(workspace_id, db=db).strftime("%Y-%m-%d")
 
     clauses = []
     if target_ids:
@@ -2855,6 +3012,60 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
     final_flt = _and_merge(*clauses)
 
     try:
+        if work_hours_question:
+            groups = list(db["attendancedays"].aggregate([
+                {"$match": final_flt},
+                {"$group": {"_id": "$user",
+                            "totalMinutes": {"$sum": {"$ifNull": ["$workedMinutes", 0]}},
+                            "days": {"$sum": 1}}},
+            ]))
+            period_label = _period_label(period) if period else (date_key or "all available dates")
+            if not groups:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[], conditions=f"workedMinutes, {period_label}",
+                    complete=True, source="attendancedays", operation="aggregate",
+                    direct_answer=f"No attendance work-hour records were found for {period_label}.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            totals = {str(group["_id"]): max(0, int(group.get("totalMinutes") or 0)) for group in groups}
+            day_count = sum(int(group.get("days") or 0) for group in groups)
+            name_filter = _workspace_filter("users", workspace_id, db)
+            user_query = _and_merge(name_filter, {"_id": {"$in": _id_variants([group["_id"] for group in groups if group.get("_id") is not None])}})
+            names = {}
+            if "users" in existing:
+                for user in db["users"].find(user_query, {"name": 1, "fullName": 1, "firstName": 1, "lastName": 1}):
+                    names[str(user["_id"])] = (user.get("name") or user.get("fullName") or
+                                                " ".join(filter(None, (user.get("firstName"), user.get("lastName")))) or "Employee")
+            def duration(minutes):
+                return f"{minutes // 60}h {minutes % 60}m"
+
+            if target_ids:
+                minutes = sum(totals.values())
+                person = kwargs.get("user_name") or names.get(str(target_ids[0]), target_person_name or "Employee")
+                answer = f"{person} worked {duration(minutes)} across {day_count} attendance day(s) for {period_label}."
+            else:
+                ranking = sorted(totals.items(), key=lambda row: (row[1], names.get(row[0], "").casefold()),
+                                 reverse=bool(re.search(r"\b(?:most|highest|maximum)\b", text, re.IGNORECASE)))
+                if re.search(r"\b(?:least|lowest|minimum)\b", text, re.IGNORECASE):
+                    ranking = ranking[:1]
+                    label = "least"
+                elif re.search(r"\b(?:most|highest|maximum)\b", text, re.IGNORECASE):
+                    ranking = ranking[:1]
+                    label = "most"
+                else:
+                    label = "total"
+                answer = f"Employee work hours for {period_label}:\n" + "\n".join(
+                    f"- {names.get(uid, 'Employee')}: {duration(minutes)}" for uid, minutes in ranking)
+                if label in {"least", "most"} and ranking:
+                    answer = f"Employee with the {label} recorded work time for {period_label}:\n" + "\n".join(
+                        f"- {names.get(uid, 'Employee')}: {duration(minutes)}" for uid, minutes in ranking)
+            return ExactResult(
+                collection="attendancedays", total=day_count, records=[], conditions=f"workedMinutes, {period_label}",
+                complete=True, source="attendancedays", operation="aggregate", direct_answer=answer,
+                timings={"db": round((time.perf_counter() - started) * 1000)},
+            )
+
         if target_ids and date_key:
             doc = db["attendancedays"].find_one(final_flt)
             if not doc:
@@ -3020,6 +3231,21 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         return None
 
     started = time.perf_counter()
+    if re.search(r"\b(?:team|department)\b", text, re.IGNORECASE):
+        if not is_admin:
+            return ExactResult(
+                collection="leaverequests", total=0, records=[], conditions="team leave permissions unavailable",
+                complete=True, source="auth", operation="clarify",
+                direct_answer="Team leave requests aren't available under your current permissions. I can check your own leave requests.",
+                timings={"db": 0},
+            )
+        return ExactResult(
+            collection="leaverequests", total=0, records=[], conditions="team membership is ambiguous",
+            complete=True, source="planner", operation="clarify",
+            direct_answer="Which team or department should I check? I can't determine its members from this request alone.",
+            timings={"db": round((time.perf_counter() - started) * 1000)},
+        )
+
     is_personal = bool(re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE))
 
     # 1. Person resolution
@@ -3047,11 +3273,25 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
                             person_candidate = cand
                             break
         if person_candidate:
-            user_ids = _ids_by_name("users", person_candidate)
-            if user_ids:
-                target_ids = _id_variants(user_ids)
-                u_doc = db["users"].find_one({"_id": {"$in": target_ids}}, {"name": 1, "fullName": 1})
-                target_person_name = (u_doc or {}).get("name") or (u_doc or {}).get("fullName") or person_candidate
+            matches = _users_named_in_workspace(person_candidate, workspace_id, db)
+            if len(matches) > 1:
+                if not is_admin and any(str(user["_id"]) != str(current_user_id) for user in matches):
+                    return ExactResult(
+                        collection="leaverequests", total=0, records=[], conditions="unauthorized",
+                        complete=True, source="auth", operation="list",
+                        direct_answer="You are not authorized to view leave records of other team members.",
+                        timings={"db": 0},
+                    )
+                return _ambiguous_user_result(matches, person_candidate, started)
+            if not matches:
+                return ExactResult(
+                    collection="leaverequests", total=0, records=[], conditions=f"user={person_candidate}",
+                    complete=True, source="leaverequests", operation="list",
+                    direct_answer=f"No matching employee was found in this workspace for '{person_candidate}'.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+            target_ids = _id_variants([matches[0]["_id"]])
+            target_person_name = (matches[0].get("name") or matches[0].get("fullName") or person_candidate)
 
         # Privacy check: non-admins cannot query other users' leaves
         if target_ids and not is_admin and current_user_id:
@@ -3077,6 +3317,10 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         bucket_clauses = []
         if target_ids:
             bucket_clauses.append({"user": {"$in": target_ids}})
+        balance_period = _extract_period(text, workspace_id=workspace_id)
+        balance_year = int(balance_period["year"]) if balance_period and balance_period.get("year") else _workspace_now(
+            workspace_id, db=db).year
+        bucket_clauses.append({"year": balance_year})
         ws_b_flt = _workspace_filter("leaveaccrualbuckets", workspace_id, db)
         if ws_b_flt:
             bucket_clauses.append(ws_b_flt)
@@ -3093,26 +3337,38 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
                 lt_id_str = str(b.get("leaveType") or "other")
                 lt_name = ltype_map.get(lt_id_str, "General Leave")
                 if lt_name not in by_type:
-                    by_type[lt_name] = {"credited": 0.0, "consumed": 0.0, "balance": 0.0}
-                cred = float(b.get("creditedAmount") or 0)
-                cons = float(b.get("consumedAmount") or 0)
-                deb = float(b.get("debitedAmount") or 0)
-                exp = float(b.get("expiredAmount") or 0)
-                bal = float(b.get("balance")) if b.get("balance") is not None else (cred - cons - deb - exp)
+                    by_type[lt_name] = {"credited": 0.0, "used": 0.0, "pending": 0.0,
+                                        "expired": 0.0, "balance": 0.0}
+                if b.get("balance") is None:
+                    return ExactResult(
+                        collection="leaveaccrualbuckets", total=0, records=[],
+                        conditions=f"leave balance for {target_person_name or 'user'}",
+                        complete=True, source="leave-balance", operation="list",
+                        direct_answer="The leave balance record is missing its documented balance value, so I can't report an accurate balance.",
+                        timings={"db": round((time.perf_counter() - started) * 1000)},
+                    )
+                cred = float(b.get("credited") or 0)
+                used = float(b.get("used") or 0)
+                pending = float(b.get("pending") or 0)
+                expired = float(b.get("expired") or 0)
+                bal = float(b["balance"])
                 by_type[lt_name]["credited"] += cred
-                by_type[lt_name]["consumed"] += cons
+                by_type[lt_name]["used"] += used
+                by_type[lt_name]["pending"] += pending
+                by_type[lt_name]["expired"] += expired
                 by_type[lt_name]["balance"] += bal
             lines = []
             for lt_name, stats in by_type.items():
                 bal_str = f"{int(stats['balance'])}" if stats['balance'].is_integer() else f"{stats['balance']:.1f}"
                 cred_str = f"{int(stats['credited'])}" if stats['credited'].is_integer() else f"{stats['credited']:.1f}"
-                cons_str = f"{int(stats['consumed'])}" if stats['consumed'].is_integer() else f"{stats['consumed']:.1f}"
-                lines.append(f"- {lt_name}: {bal_str} days remaining ({cred_str} credited, {cons_str} used)")
+                used_str = f"{int(stats['used'])}" if stats['used'].is_integer() else f"{stats['used']:.1f}"
+                pending_str = f"{int(stats['pending'])}" if stats['pending'].is_integer() else f"{stats['pending']:.1f}"
+                lines.append(f"- {lt_name}: {bal_str} days remaining ({cred_str} credited, {used_str} used, {pending_str} pending)")
             p_label = f"{target_person_name}'s" if target_person_name and target_person_name.lower() != "your" else "Your"
-            answer = f"{p_label} leave quota balance:\n" + "\n".join(lines)
+            answer = f"{p_label} leave quota balance for {balance_year}:\n" + "\n".join(lines)
             return ExactResult(
                 collection="leaveaccrualbuckets", total=len(buckets), records=[],
-                conditions=f"leave balance for {target_person_name or 'user'}",
+                conditions=f"leave balance for {target_person_name or 'user'} in {balance_year}",
                 complete=True, source="leave-balance", operation="list",
                 direct_answer=answer, timings={"db": round((time.perf_counter() - started) * 1000)}
             )
@@ -3121,7 +3377,7 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
                 collection="leaveaccrualbuckets", total=0, records=[],
                 conditions=f"leave balance for {target_person_name}",
                 complete=True, source="leave-balance", operation="list",
-                direct_answer=f"No leave balance records were found for {target_person_name}.",
+                direct_answer=f"No leave balance records were found for {target_person_name} in {balance_year}.",
                 timings={"db": round((time.perf_counter() - started) * 1000)}
             )
 
@@ -3156,7 +3412,7 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
             clauses.append({"leaveType": {"$in": [m["_id"] for m in lt_matches]}})
 
     # Month / period / date filter
-    period = _extract_period(text)
+    period = _extract_period(text, workspace_id=workspace_id)
     period_label = ""
     if period and "start" in period and "end" in period:
         from datetime import datetime, time as dtime
@@ -3358,8 +3614,12 @@ def _leave_time_answer(question: str, history: list = None, current_user_id: str
     # Only explicit logged-time comparisons belong to cards; leave counts use leave requests.
     if (_LEAVE_COUNT_SUPERLATIVE_PATTERN.search(text)
             and not _LEAVE_TIME_QUESTION_PATTERN.search(text)):
-        return _leave_requests_answer(question, current_user_id=current_user_id, history=history,
-                                      is_admin=is_admin, workspace_id=workspace_id)
+        result = _leave_requests_answer(question, current_user_id=current_user_id, history=history,
+                                        is_admin=is_admin, workspace_id=workspace_id)
+        if result is not None:
+            return result
+        # Older installations may only have leave-time data on cards. Keep that
+        # compatibility path available when the canonical leave collection is absent.
     if (not _LEAVE_TIME_QUESTION_PATTERN.search(text)
             and not _LEAVE_COUNT_SUPERLATIVE_PATTERN.search(text)):
         return _leave_requests_answer(question, current_user_id=current_user_id, history=history,
@@ -3373,11 +3633,11 @@ def _leave_time_answer(question: str, history: list = None, current_user_id: str
     personal = bool(current_user_id and re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE))
     requested_person = None if personal else (_leave_person_candidate(text)
                                               or _logged_time_person_candidate(text))
-    target_date = _extract_date_from_question(text)
+    target_date = _extract_date_from_question(text, workspace_id=workspace_id)
     # Month/year/week scoping ("who has highest leaves in august month"): like
     # _logged_time_answer, use the period range so month-only questions do not
     # require an exact day.
-    period = _extract_period(text)
+    period = _extract_period(text, workspace_id=workspace_id)
     target_date = None if period is not None else target_date
 
     db = mongo_service.get_db()
@@ -4209,7 +4469,7 @@ def _mentions_self(text: str, user_id: str) -> bool:
 
 
 def _personal_logged_time_question(question: str) -> bool:
-    return bool(re.search(r"\b(?:my|mine|myself)\b", question or "", re.IGNORECASE))
+    return bool(re.search(r"\b(?:my|mine|myself|i)\b|\b(?:for|by|to)\s+me\b", question or "", re.IGNORECASE))
 
 
 def is_logged_time_followup(question: str, history: list = None) -> bool:
@@ -4227,6 +4487,7 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
     logged-time entry is returned, regardless of STRUCT_MAX_RECORDS or MAX_RECORD_CHARS.
     """
     text = " ".join((question or "").split())
+    started = time.perf_counter()
     followup = is_logged_time_followup(text, history)
     if not is_logged_time_question(text) and not followup:
         return None
@@ -4252,8 +4513,8 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
     # logged-time entry to an admin account.
     if candidate_person and _norm(candidate_person) in {"this", "that", "these", "those"}:
         candidate_person = None
-    period = _extract_period(text)
-    target_date = _extract_date_from_question(text)
+    period = _extract_period(text, workspace_id=workspace_id)
+    target_date = _extract_date_from_question(text, workspace_id=workspace_id)
     target_date_str = _period_label(period)
     personal = bool(
         current_user_id and
@@ -4300,9 +4561,18 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
         person_ids = _id_variants([current_user_id])
         person_name = next(iter(_logged_time_user_names(db, person_ids).values()), "you")
     elif requested_person:
-        person_ids = _id_variants(_ids_by_name("users", requested_person))
+        matches = _users_named_in_workspace(requested_person, workspace_id, db)
+        if not is_admin and current_user_id and any(str(user["_id"]) != str(current_user_id) for user in matches):
+            return ExactResult(
+                collection="cards", total=0, records=[], conditions=f"not authorized: {requested_person}",
+                complete=True, source="auth", operation="list",
+                direct_answer=f"You are not authorized to view logged time for '{requested_person}'.",
+            )
+        if len(matches) > 1:
+            return _ambiguous_user_result(matches, requested_person, started)
+        person_ids = _id_variants([matches[0]["_id"]]) if matches else []
         if person_ids:
-            person_name = next(iter(_logged_time_user_names(db, person_ids).values()), requested_person)
+            person_name = _logged_time_user_names(db, person_ids).get(str(matches[0]["_id"]), requested_person)
 
     # Privacy: a non-admin account may only read its own logged-time data. It may never
     # view another person's logged time, and "all logged time" is restricted to the asker.
@@ -4340,7 +4610,7 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
             requested_person = None
         else:
             return _logged_time_empty(f"'{requested_person}' (logged time)",
-                                      f"No user matched the name '{requested_person}'.")
+                                      f"No user matched the name '{requested_person}' in this workspace.")
 
     existing = set(db.list_collection_names())
     boards = {}
@@ -4396,14 +4666,19 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
     target_board_id = None
     if requested_project and boards:
         req_norm = _norm(requested_project)
+        def project_tokens(value):
+            return {_singular(token) for token in re.findall(r"[a-z0-9]+", _norm(value))
+                    if token not in {"task", "tasks", "card", "cards", "project", "projects", "board", "boards"}}
+        wanted_tokens = project_tokens(requested_project)
         for b_id, b_name in boards.items():
-            if _norm(b_name) == req_norm:
+            if _norm(b_name) == req_norm or project_tokens(b_name) == wanted_tokens:
                 target_board_id = b_id
                 requested_project = b_name
                 break
         if not target_board_id:
             for b_id, b_name in boards.items():
-                if req_norm == _norm(b_name) or req_norm in _norm(b_name).split() or _norm(b_name) == req_norm:
+                if (req_norm == _norm(b_name) or req_norm in _norm(b_name).split()
+                        or (wanted_tokens and wanted_tokens.issubset(project_tokens(b_name)))):
                     target_board_id = b_id
                     requested_project = b_name
                     break
@@ -4716,10 +4991,21 @@ def _logged_time_for_project(project_filter: str):
     if "boards" not in collections:
         return None
 
+    def normalize_project_tokens(value):
+        normalized = []
+        for token in _norm(value).split():
+            if len(token) > 4 and token.endswith("ies"):
+                token = token[:-3] + "y"
+            elif len(token) > 3 and token.endswith("s"):
+                token = token[:-1]
+            normalized.append(token)
+        return normalized
+
     wanted = _norm(project_filter)
-    tokens = wanted.split()
+    tokens = normalize_project_tokens(project_filter)
     boards = [board for board in db["boards"].find({}, {"name": 1, "project": 1})
-              if all(token in _norm(board.get("name") or board.get("project") or "") for token in tokens)]
+              if all(token in normalize_project_tokens(board.get("name") or board.get("project") or "")
+                     for token in tokens)]
     board_ids = {str(board["_id"]): board for board in boards}
     # Some imported workspaces store the project label on a card title while
     # the referenced board has a generic or unrelated name. Resolve those cards
@@ -5100,9 +5386,6 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
     the answers below that have no internal scope enforcement (user attributes, person
     lookups, employee work status, planner/catalog reads) run only for admins.
     """
-    if not settings.STRUCTURED_QUERIES:
-        return None
-
     workspace_employee_list = _workspace_employee_list_answer(question, is_admin=is_admin, workspace_id=workspace_id)
     if workspace_employee_list is not None:
         workspace_employee_list.timings = {"plan": 0, "db": 0}
@@ -5133,12 +5416,19 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
         leave_time.timings = {"plan": 0, **leave_time.timings}
         return leave_time
 
-    logged_time = _logged_time_answer(question, history=history, current_user_id=current_user_id,
-                                      is_admin=is_admin, workspace_id=workspace_id)
+    logged_time = None if is_attendance_work_hours_question(question, history) else _logged_time_answer(
+        question, history=history, current_user_id=current_user_id,
+        is_admin=is_admin, workspace_id=workspace_id)
     if logged_time is not None:
         logged_time.context = _context(logged_time)
         logged_time.timings = {"plan": 0, **logged_time.timings}
         return logged_time
+
+    # Exact privacy-sensitive and time-record paths above are required product
+    # behavior and remain available even when optional planner/catalog queries are
+    # disabled. The setting controls only the broader query-planning fallback.
+    if not settings.STRUCTURED_QUERIES:
+        return None
 
     project_type_result = _project_type_answer(
         question, workspace_id=workspace_id,
@@ -5258,8 +5548,13 @@ def try_current_user_work(question: str, user_id: str, history: list = None, use
     ))
     is_personal_attendance = (
         not is_team_attendance
-        and bool(re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b", question, re.IGNORECASE)
-                 and _ATTENDANCE_PATTERN.search(question))
+        and bool(
+            (re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b", question, re.IGNORECASE)
+                 or (is_attendance_work_hours_question(question, history)
+                     and (re.search(r"\b(?:i|me)\b", question, re.IGNORECASE)
+                          or _work_hours_history_is_personal(history))))
+            and (_ATTENDANCE_PATTERN.search(question) or is_attendance_work_hours_question(question, history))
+        )
     )
     if is_personal_attendance:
         attendance = _attendance_answer(
@@ -5268,11 +5563,11 @@ def try_current_user_work(question: str, user_id: str, history: list = None, use
         if attendance is not None:
             attendance.context = _context(attendance)
             return attendance
-    personal = _personal_logged_time_question(question) or any(
+    personal = not is_attendance_work_hours_question(question, history) and (_personal_logged_time_question(question) or any(
         isinstance(turn, dict) and _personal_logged_time_question(turn.get("question", ""))
         and is_logged_time_question(turn.get("question", ""))
         for turn in (history or [])
-    )
+    ))
     if not personal:
         return None
     result = _leave_time_answer(question, history=history, current_user_id=user_id, workspace_id=workspace_id)

@@ -2,6 +2,7 @@
 import logging
 from asyncio import iscoroutinefunction
 from time import perf_counter
+from uuid import uuid4
 
 from django.utils.decorators import sync_and_async_middleware
 
@@ -9,9 +10,11 @@ logger = logging.getLogger("rag.http")
 
 
 def _log(request, response, started):
+    request_id = getattr(request, "request_id", None) or uuid4().hex
+    response["X-Request-ID"] = request_id
     if not request.path.startswith("/static/"):
-        logger.info("%s %s -> %s in %.0f ms", request.method, request.path,
-                    response.status_code, (perf_counter() - started) * 1000)
+        logger.info("request_id=%s %s %s -> %s in %.0f ms", request_id, request.method,
+                    request.path, response.status_code, (perf_counter() - started) * 1000)
 
 
 @sync_and_async_middleware
@@ -19,6 +22,7 @@ def request_log_middleware(get_response):
     if iscoroutinefunction(get_response):
         async def middleware(request):
             started = perf_counter()
+            request.request_id = uuid4().hex
             response = await get_response(request)
             if request.method == "HEAD" and hasattr(response, "content"):
                 response.content = b""
@@ -27,6 +31,7 @@ def request_log_middleware(get_response):
     else:
         def middleware(request):
             started = perf_counter()
+            request.request_id = uuid4().hex
             response = get_response(request)
             if request.method == "HEAD" and hasattr(response, "content"):
                 response.content = b""
