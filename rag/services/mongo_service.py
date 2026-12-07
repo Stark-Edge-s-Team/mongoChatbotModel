@@ -10,6 +10,7 @@ from django.conf import settings
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 
+from . import retrieval_logger
 from .exceptions import ConfigError, MongoServiceError
 
 logger = logging.getLogger(__name__)
@@ -61,7 +62,12 @@ def _get_client() -> MongoClient:
 
 def get_db():
     """The source database holding your data."""
-    return _get_client()[_require("MONGO_DATABASE")]
+    return retrieval_logger.wrap_db(_get_client()[_require("MONGO_DATABASE")])
+
+
+def traced_db():
+    """Return the active database wrapped with query-retrieval tracing (even when get_db is mocked)."""
+    return retrieval_logger.wrap_db(get_db())
 
 
 def get_embeddings_collection():

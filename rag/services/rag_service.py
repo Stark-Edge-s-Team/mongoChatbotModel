@@ -16,8 +16,8 @@ from urllib.parse import urlparse
 from django.conf import settings
 
 from . import (action_guard, cache_service, embedding_service, embedding_store, llm_service, retrieval,
-               chat_memory, mem0_memory, mongo_service, structured_query, vector_index, query_correction,
-               authorization_service, policy_service)
+               chat_memory, mem0_memory, mongo_service, retrieval_logger, structured_query, vector_index,
+               query_correction, authorization_service, policy_service)
 from .exceptions import AuthorizationError, ChatbotError, InvalidRequestError, LLMError
 from .llm_service import NOT_FOUND_ANSWER
 from .structured_query import _sanitize_ids, _HEX24_STANDALONE
@@ -223,7 +223,7 @@ def check_company_identity(question: str, scope) -> str | None:
             return "You are not authorized to view other members' company details."
         try:
             from . import mongo_service
-            db = mongo_service.get_db()
+            db = mongo_service.traced_db()
             # Direct name lookup across common name fields.
             user = db["users"].find_one(
                 {
@@ -332,7 +332,7 @@ def _clean_context_ids(text: str) -> str:
     found_ids = list(set(_HEX24_STANDALONE.findall(text)))
     if found_ids:
         try:
-            from .mongo_service import get_db
+            from .mongo_service import traced_db as get_db
             from bson import ObjectId
             db = get_db()
             candidates = []
@@ -477,7 +477,7 @@ def _distinct_person_sources(sources: list[dict]) -> list[dict]:
         name = str(source.get("name") or "").strip()
         if not name or _HEX24_STANDALONE.fullmatch(name):
             try:
-                db = mongo_service.get_db()
+                db = mongo_service.traced_db()
                 user = db["users"].find_one({"_id": {"$in": structured_query._id_variants([doc_id])}}, {"name": 1, "fullName": 1})
                 name = (user or {}).get("name") or (user or {}).get("fullName") or ""
             except Exception:
@@ -496,7 +496,7 @@ def _distinct_person_sources(sources: list[dict]) -> list[dict]:
 
 def _person_disambiguation_answer(sources: list[dict]) -> str:
     """Build a clean disambiguation answer without exposing raw database IDs."""
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     lines = []
     for s in sources:
         doc_id = s.get("document_id")
@@ -879,11 +879,69 @@ def ask(
     workspace_id=None,
     resolved_scope=None,
 ) -> dict:
+    trace, token = retrieval_logger.start_trace(
+        operation="ask",
+        question=str(question) if isinstance(question, str) else "",
+        user_id=str(resolved_scope.user_id if resolved_scope else (user_id or "")) or None,
+        workspace_id=str(resolved_scope.workspace_id if resolved_scope else (workspace_id or "")) or None,
+    )
+    trace_status = "success"
+    err_msg = None
+    result = None
+    try:
+        result = _ask_impl(
+            question, top_k=top_k, collections=collections, hops=hops,
+            session_id=session_id, edit_index=edit_index, user_id=user_id,
+            email=email, history=history, workspace_id=workspace_id,
+            resolved_scope=resolved_scope, trace=trace,
+        )
+        if result.get("blocked"):
+            trace_status = "blocked"
+        elif result.get("clarify"):
+            trace_status = "clarify"
+        elif not result.get("sources") and _is_refusal(result.get("answer", "")):
+            trace_status = "no_data"
+        return result
+    except AuthorizationError as exc:
+        trace_status = "denied"
+        err_msg = exc.message
+        raise
+    except ChatbotError as exc:
+        trace_status = "error"
+        err_msg = exc.message
+        raise
+    except Exception as exc:
+        trace_status = "error"
+        err_msg = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        summary = retrieval_logger.finish_trace(trace, token, status=trace_status, error_message=err_msg)
+        if isinstance(result, dict):
+            result["retrieval_trace"] = summary
+
+
+def _ask_impl(
+    question,
+    top_k=None,
+    collections=None,
+    hops=None,
+    session_id=None,
+    edit_index=None,
+    user_id=None,
+    email=None,
+    history=None,
+    workspace_id=None,
+    resolved_scope=None,
+    trace=None,
+) -> dict:
     question = validate_question(question)
+    if trace is not None:
+        trace.question = question[:240]
     if session_id is not None and (not isinstance(session_id, str) or not re.fullmatch(r"[A-Fa-f0-9-]{1,64}", session_id)):
         raise InvalidRequestError("'session_id' must be a valid session identifier.")
     warning = action_guard.warning_for_request(question)
     if warning:
+        retrieval_logger.set_intent("safety_warning", f"Blocked by action_guard ({warning.get('category')})")
         return {
             "question": question,
             "answer": warning["message"],
@@ -895,6 +953,9 @@ def ask(
             "timings_ms": {"total": 0},
         }
     scope = resolved_scope or authorization_service.resolve_scope(user_id, email=email, workspace_id=workspace_id)
+    if trace is not None:
+        trace.user_id = scope.user_id
+        trace.workspace_id = scope.workspace_id
     chat_owner_id = scope.chat_owner_id
 
     # Keep saved chat transcripts available to the UI, but do not use prior turns
@@ -907,6 +968,7 @@ def ask(
     # so answer them before the mentions-another-user guard.
     self_identity = check_self_identity(question, scope)
     if self_identity is not None:
+        retrieval_logger.set_intent("self_identity", "Matched SELF_IDENTITY_PATTERNS")
         result = {
             "question": question,
             "answer": self_identity,
@@ -921,6 +983,7 @@ def ask(
     # Company identity check – placed after the anti‑OSINT guard as recommended.
     company_identity = check_company_identity(question, scope)
     if company_identity is not None:
+        retrieval_logger.set_intent("company_identity", "Matched COMPANY_IDENTITY_PATTERNS")
         result = {
             "question": question,
             "answer": company_identity,
@@ -935,6 +998,7 @@ def ask(
     if not scope.is_admin and (
         structured_query.is_person_lookup_question(question) or structured_query.is_person_attribute_question(question)
     ) and authorization_service.mentions_another_user(question, scope.user_id, scope.user_name):
+        retrieval_logger.set_intent("cross_user_denied", "Non-admin queried another user's person/attribute details")
         raise AuthorizationError("You are not authenticated , to access information")
     if session_id and not chat_memory.can_access(session_id, owner_id=chat_owner_id):
         raise InvalidRequestError("This chat session does not belong to your account.")
@@ -962,6 +1026,7 @@ def ask(
 
     selected_person = _person_selected_from_history(question, history)
     if selected_person:
+        retrieval_logger.set_intent("person_selection", "Resolved bare name selection from prior turn")
         result = {
             "question": question,
             "answer": f"Got it — {selected_person['name']}. What would you like to know about them?",
@@ -975,6 +1040,7 @@ def ask(
 
     conversational = check_conversational(question)
     if conversational is not None:
+        retrieval_logger.set_intent("conversational", "Matched greeting/capabilities/thanks fast-path")
         result = {
             "question": question,
             "answer": conversational,
@@ -987,6 +1053,7 @@ def ask(
         return result
 
     if history and _is_ordinal_followup(question):
+        retrieval_logger.set_intent("clarify_ordinal", "Ordinal follow-up requires named item")
         result = {
             "question": question,
             "answer": "I can’t reliably identify that item from the earlier generated list. Please repeat the list or name the item you mean.",
@@ -1000,6 +1067,7 @@ def ask(
         return result
 
     if _has_ambiguous_person_reference(question, history):
+        retrieval_logger.set_intent("clarify_ambiguous_person", "Pronoun reference has zero or multiple referents")
         result = {
             "question": question,
             "answer": "Which person do you mean? Please give me their name so I can look up the right information.",
@@ -1023,6 +1091,7 @@ def ask(
     # through to the existing structured pipeline below.
     policy_result = policy_service.answer(query_text, scope=scope, history=history)
     if policy_result is not None:
+        retrieval_logger.set_intent("leave_policy", "Matched company policy knowledge handler")
         policy_result = dict(policy_result)
         policy_result["question"] = question
         policy_result["cached"] = False
@@ -1045,6 +1114,7 @@ def ask(
             workspace_id=scope.workspace_id, is_admin=scope.is_admin,
         )
         if personal_work is not None:
+            retrieval_logger.set_intent("personal_work", f"Matched current-user work handler ({personal_work.collection})")
             result = _exact_answer(question, personal_work, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1055,6 +1125,7 @@ def ask(
         uncompleted_projects = structured_query._uncompleted_projects_answer(
             query_text, workspace_id=scope.workspace_id)
         if uncompleted_projects is not None:
+            retrieval_logger.set_intent("uncompleted_projects", "Matched negated project-status rule")
             result = _exact_answer(question, uncompleted_projects, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1069,6 +1140,7 @@ def ask(
             workspace_id=scope.workspace_id,
         )
         if exact_projects is not None:
+            retrieval_logger.set_intent("project_type", "Matched project-type structured filter")
             result = _exact_answer(question, exact_projects, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1084,6 +1156,16 @@ def ask(
                  history_key, memory_context, vector_index.current_version())
     cached = _answer_cache.get(cache_key)
     if cached is not None:
+        retrieval_logger.set_intent("cached", "Served from TTL answer cache")
+        retrieval_logger.record_event(
+            collection=cached.get("collection") or "answer_cache",
+            method="cache.get",
+            query={"question": normalized_question},
+            documents_retrieved=len(cached.get("sources") or []),
+            duration_ms=0.0,
+            why="Answer cache hit for matching scope and index version",
+            status="ok",
+        )
         result = copy.deepcopy(cached)
         result["cached"] = True
         _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
@@ -1111,6 +1193,7 @@ def ask(
                 workspace_id=scope.workspace_id,
             )
             if leave_time_exact is not None:
+                retrieval_logger.set_intent("leave_records", f"Matched leave pattern ({leave_time_exact.collection})")
                 result = _exact_answer(question, leave_time_exact, history, memory_context=memory_context)
                 _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
                 return result
@@ -1126,6 +1209,7 @@ def ask(
                 restrict_unscoped=True,
             )
             if leave_types_exact is not None:
+                retrieval_logger.set_intent("leave_types", "Matched _LEAVE_TYPES_PATTERN")
                 result = _exact_answer(question, leave_types_exact, history, memory_context=memory_context)
                 _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
                 return result
@@ -1139,6 +1223,7 @@ def ask(
     ))
     # Prevent guest users (non‑admin) from accessing any logged‑time data.
     if logged_time_question and not scope.is_admin and scope.user_id.startswith("guest:"):
+        retrieval_logger.set_intent("logged_time", "Denied guest logged-time query")
         raise AuthorizationError("Guest users are not permitted to view logged‑time information.")
     if logged_time_question:
         exact = structured_query.try_structured(
@@ -1150,6 +1235,7 @@ def ask(
             workspace_id=scope.workspace_id,
         )
         if exact is not None:
+            retrieval_logger.set_intent("logged_time", f"Matched logged-time query ({exact.collection})")
             result = _exact_answer(question, exact, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1158,6 +1244,7 @@ def ask(
     attendance_question = bool(structured_query._ATTENDANCE_PATTERN.search(query_text)
                                or structured_query.is_attendance_work_hours_question(query_text, history))
     if attendance_question and not scope.is_admin and scope.user_id.startswith("guest:"):
+        retrieval_logger.set_intent("attendance", "Denied guest attendance query")
         raise AuthorizationError("Guest users are not permitted to view attendance information.")
     if attendance_question:
         exact = structured_query.try_structured(
@@ -1169,6 +1256,7 @@ def ask(
             workspace_id=scope.workspace_id,
         )
         if exact is not None:
+            retrieval_logger.set_intent("attendance", f"Matched attendance query ({exact.collection})")
             result = _exact_answer(question, exact, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1185,6 +1273,7 @@ def ask(
             workspace_id=scope.workspace_id,
         )
         if exact is not None:
+            retrieval_logger.set_intent("team_lookup", f"Matched team/assignee intent ({exact.collection})")
             result = _exact_answer(question, exact, history, memory_context=memory_context)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
@@ -1209,6 +1298,10 @@ def ask(
             workspace_id=scope.workspace_id,
         )
         if exact is not None:
+            retrieval_logger.set_intent(
+                f"structured_{exact.source}",
+                f"Structured query on '{exact.collection}' ({exact.operation}: {exact.conditions})",
+            )
             result = _exact_answer(question, exact, history, memory_context=memory_context)
             if exact.source != "name-match":
                 _answer_cache.set(cache_key, copy.deepcopy(result))
@@ -1216,6 +1309,7 @@ def ask(
             return result
         cache_result = False
 
+    retrieval_logger.set_intent("semantic_rag", "Hybrid vector + keyword search with multi-hop expansion")
     timings, started = {}, time.perf_counter()
 
     def mark(stage):
@@ -1293,15 +1387,63 @@ def ask(
 def search(query, top_k=None, collections=None, hybrid=None, expand=False, hops=None, user_id=None,
            email=None, workspace_id=None, resolved_scope=None) -> dict:
     """Semantic (and keyword) search without the LLM."""
+    trace, token = retrieval_logger.start_trace(
+        operation="search",
+        question=str(query) if isinstance(query, str) else "",
+        user_id=str(resolved_scope.user_id if resolved_scope else (user_id or "")) or None,
+        workspace_id=str(resolved_scope.workspace_id if resolved_scope else (workspace_id or "")) or None,
+    )
+    trace_status = "success"
+    err_msg = None
+    result = None
+    try:
+        retrieval_logger.set_intent("search", "Direct semantic/keyword search endpoint")
+        result = _search_impl(
+            query, top_k=top_k, collections=collections, hybrid=hybrid, expand=expand,
+            hops=hops, user_id=user_id, email=email, workspace_id=workspace_id,
+            resolved_scope=resolved_scope, trace=trace,
+        )
+        if result.get("blocked"):
+            trace_status = "blocked"
+        elif not result.get("results"):
+            trace_status = "no_data"
+        return result
+    except AuthorizationError as exc:
+        trace_status = "denied"
+        err_msg = exc.message
+        raise
+    except ChatbotError as exc:
+        trace_status = "error"
+        err_msg = exc.message
+        raise
+    except Exception as exc:
+        trace_status = "error"
+        err_msg = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        summary = retrieval_logger.finish_trace(trace, token, status=trace_status, error_message=err_msg)
+        if isinstance(result, dict):
+            result["retrieval_trace"] = summary
+
+
+def _search_impl(query, top_k=None, collections=None, hybrid=None, expand=False, hops=None, user_id=None,
+                 email=None, workspace_id=None, resolved_scope=None, trace=None) -> dict:
     query = validate_question(query)
+    if trace is not None:
+        trace.question = query[:240]
     warning = action_guard.warning_for_request(query)
     if warning:
+        retrieval_logger.set_intent("safety_warning", f"Blocked by action_guard ({warning.get('category')})")
         return {"query": query, "results": [], "blocked": True, "warning": warning,
                 "timings_ms": {"total": 0}}
     search_query = query_correction.expand_query(query_correction.correct_query(query))
     started = time.perf_counter()
     scope = resolved_scope or authorization_service.resolve_scope(user_id, email=email, workspace_id=workspace_id)
+    if trace is not None:
+        trace.user_id = scope.user_id
+        trace.workspace_id = scope.workspace_id
     if not scope.is_admin and authorization_service.mentions_another_user(query, scope.user_id, scope.user_name):
+        retrieval_logger.set_intent("cross_user_denied", "Non-admin search referenced another user")
         raise AuthorizationError("You are not authenticated , to access information")
     hits = retrieval.search(search_query, top_k=top_k, collections=collections, hybrid=hybrid,
                             allowed_ids=scope.embedding_ids, filter_key=scope.cache_key)

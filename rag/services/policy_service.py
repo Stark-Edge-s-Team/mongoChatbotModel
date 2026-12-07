@@ -775,7 +775,7 @@ def _personal_leave_docs(scope):
         return []
     try:
         from . import mongo_service, structured_query
-        db = mongo_service.get_db()
+        db = mongo_service.traced_db()
         if "leaverequests" not in db.list_collection_names():
             return []
         query = {"requester": {"$in": structured_query._id_variants([scope.user_id])}}

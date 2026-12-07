@@ -3,11 +3,12 @@ Retrieval: hybrid search (vector + keyword, fused with Reciprocal Rank Fusion)
 and multi-hop expansion (follow relationships forward and backward).
 """
 import logging
+import time
 from dataclasses import dataclass, field
 
 from django.conf import settings
 
-from . import embedding_service, embedding_store, keyword_search, mongo_service, vector_index
+from . import embedding_service, embedding_store, keyword_search, mongo_service, retrieval_logger, vector_index
 from . import document_converter
 from .exceptions import VectorStoreError
 
@@ -77,15 +78,38 @@ def search(query: str, top_k: int = None, collections=None, hybrid: bool = None,
 
     query_vector = embedding_service.embed_query(query)
     wide = top_k * 3
+    vec_started = time.perf_counter()
     vector_hits = [(i, s) for i, s in index.search(query_vector, wide, collections, allowed_ids, filter_key)
                    if s >= settings.MIN_SCORE]
+    retrieval_logger.record_event(
+        collection=",".join(collections) if collections else "qdrant_all",
+        method="qdrant.vector_search",
+        query={"query": query, "top_k": wide, "collections": collections, "min_score": settings.MIN_SCORE},
+        documents_retrieved=len(vector_hits),
+        duration_ms=(time.perf_counter() - vec_started) * 1000,
+        why="Dense vector similarity search in Qdrant",
+        status="ok" if vector_hits else "empty",
+    )
+    kw_started = time.perf_counter()
     keyword_hits = keyword_search.search(query, wide, collections, allowed_ids) if hybrid else []
+    if hybrid:
+        retrieval_logger.record_event(
+            collection=",".join(collections) if collections else "mongodb_text_all",
+            method="mongodb.keyword_search",
+            query={"query": query, "limit": wide, "collections": collections},
+            documents_retrieved=len(keyword_hits),
+            duration_ms=(time.perf_counter() - kw_started) * 1000,
+            why="MongoDB keyword text search for exact names/IDs/terms",
+            status="ok" if keyword_hits else "empty",
+        )
     if not vector_hits and not keyword_hits:
         return []
 
     vector_scores, keyword_scores = dict(vector_hits), dict(keyword_hits)
     fused = rrf_fuse(vector_hits, keyword_hits, top_k, settings.KEYWORD_WEIGHT, settings.RRF_K)
+    fetch_started = time.perf_counter()
     docs = embedding_store.get_many([doc_id for doc_id, _ in fused])
+    fetch_ms = (time.perf_counter() - fetch_started) * 1000
     q_lower = query.lower()
     wants_noise = any(w in q_lower for w in ("notification", "activity", "activities", "log", "audit", "slack", "history", "version"))
     noise_cols = {"notifications", "salesactivitylogs", "slackanalytics", "auditlogs", "superadminauditlogs", "versionhistories", "_migrations", "chatsyncoutboxes", "platformbootstraps"}
@@ -103,6 +127,16 @@ def search(query: str, top_k: int = None, collections=None, hybrid: bool = None,
             continue
         hits.append(_to_hit(doc, score=fused_score, vector_score=vector_scores.get(doc_id),
                             keyword_score=keyword_scores.get(doc_id)))
+    hit_collections = sorted({h.collection for h in hits if h.collection})
+    retrieval_logger.record_event(
+        collection=",".join(hit_collections) if hit_collections else "none",
+        method="rrf.fuse_and_fetch",
+        query={"query": query, "top_k": top_k, "fused_candidates": len(fused)},
+        documents_retrieved=len(hits),
+        duration_ms=fetch_ms,
+        why="Reciprocal Rank Fusion and chunk payload retrieval",
+        status="ok" if hits else "empty",
+    )
     return hits
 
 
@@ -121,6 +155,7 @@ def expand(hits: list, hops: int = None, max_related: int = None, allowed_ids=No
 
     seen_docs = {h.doc_key for h in hits}
     related, frontier = [], hits
+    expand_started = time.perf_counter()
     for level in range(hops):
         wanted = {}                       # embedding id -> via
         for hit in frontier:
@@ -168,4 +203,14 @@ def expand(hits: list, hops: int = None, max_related: int = None, allowed_ids=No
         frontier = new_hits
         if len(related) >= max_related or not frontier:
             break
+    rel_collections = sorted({h.collection for h in related if h.collection})
+    retrieval_logger.record_event(
+        collection=",".join(rel_collections) if rel_collections else "none",
+        method="qdrant.multi_hop_expand",
+        query={"hops": hops, "max_related": max_related, "seed_hits": len(hits)},
+        documents_retrieved=len(related),
+        duration_ms=(time.perf_counter() - expand_started) * 1000,
+        why="Multi-hop forward and reverse relationship expansion",
+        status="ok" if related else "empty",
+    )
     return related[:max_related]

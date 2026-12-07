@@ -95,7 +95,7 @@ def _exec_resolver(catalog: dict):
     names = known_collections()
     with _lock:
         if _resolver is None or _resolver.collections != names:
-            _resolver = relationships.RelationshipResolver(mongo_service.get_db(), names)
+            _resolver = relationships.RelationshipResolver(mongo_service.traced_db(), names)
         for cname, info in catalog.items():
             for path, meta in info["fields"].items():
                 if meta.get("ref"):
@@ -124,7 +124,7 @@ def _scalars(doc, path="", depth=0):
 
 def _build(resolver=None) -> dict:
     """Sample every collection. This is the slow part (it probes id fields), so it runs at ingest, not per question."""
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     names = [name for name in mongo_service.list_collections()
              if not mongo_service.is_blocked_collection(name)]
     _memory.set("names", names)
@@ -445,14 +445,14 @@ def _ids_by_name(target: str, value: str) -> list:
     fields = NAME_FIELDS + EXTRA_NAME_FIELDS
     cond = {"$and": [{"$or": [{f: re.compile(rf"\b{re.escape(t)}\b", re.IGNORECASE)} for f in fields]} for t in tokens]}
     ids = []
-    for doc in mongo_service.get_db()[target].find(cond, {"_id": 1}).limit(50):
+    for doc in mongo_service.traced_db()[target].find(cond, {"_id": 1}).limit(50):
         ids.extend([doc["_id"], str(doc["_id"])])
     if not ids and len(tokens) == 1 and len(tokens[0]) >= 4:
         raw_token = tokens[0]
         norm_token = _norm(raw_token)
         clean_norm = norm_token[:-1] if norm_token.endswith("s") and not norm_token.endswith("ss") and len(norm_token) > 3 else norm_token
         projection = {"_id": 1, **{f: 1 for f in fields}}
-        for doc in mongo_service.get_db()[target].find({}, projection).limit(100):
+        for doc in mongo_service.traced_db()[target].find({}, projection).limit(100):
             matched = False
             for f in fields:
                 val = doc.get(f)
@@ -583,7 +583,7 @@ def _uncompleted_projects_answer(question: str, workspace_id=None):
     if not _UNCOMPLETED_PROJECT_QUESTION.search(question or ""):
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     flt = _and_merge(
         _workspace_filter("boards", workspace_id, db),
         {"status": re.compile(r"^(planning|in[- ]?progress)$", re.IGNORECASE)},
@@ -644,7 +644,7 @@ def _project_type_answer(question: str, workspace_id=None, restrict_unscoped=Fal
     if restrict_unscoped and not is_admin and not workspace_id:
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     project_type = None
     if re.search(r"\bin[- ]?house\b", question, re.IGNORECASE):
         project_type = re.compile(r"^in[- ]?house$", re.IGNORECASE)
@@ -852,7 +852,7 @@ def _user_attribute_answer(question: str, history: list = None, workspace_id=Non
     if not tokens:
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     started = time.perf_counter()
     name_fields = ("name", "fullName", "firstName", "lastName", "username", "displayName", "email")
     limit = min(settings.STRUCT_MAX_RECORDS, 10)
@@ -973,7 +973,7 @@ def _workspace_role_answer(question: str, workspace_id=None):
     if not workspace_name:
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
     name_filter = {"$and": [
         {"name": {"$regex": re.escape(token), "$options": "i"}} for token in tokens
@@ -1077,7 +1077,7 @@ def _workspace_employee_list_answer(question: str, is_admin: bool, workspace_id:
     tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
     if not tokens:
         return None
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     name_filter = {"$and": [{"$or": [{field: {"$regex": re.escape(token), "$options": "i"}}
                                           for field in ("name", "title")]} for token in tokens]}
     if workspace_id:
@@ -1116,7 +1116,7 @@ def _workspace_employee_count_answer(question: str, is_admin: bool, workspace_id
     if not tokens:
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     name_filter = {"$and": [
         {"$or": [
             {field: {"$regex": re.escape(token), "$options": "i"}}
@@ -1184,7 +1184,7 @@ def _person_lookup(question: str, workspace_id=None):
         {"$or": [{field: re.compile(re.escape(token), re.IGNORECASE)} for field in fields]}
         for token in tokens
     ]}
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     started = time.perf_counter()
     users = db["users"]
     flt = _and_merge(_workspace_filter("users", workspace_id, db), condition)
@@ -1281,7 +1281,7 @@ def _execute_tool_action(plan: dict, catalog: dict, source: str, include_logged_
                          current_user_id: str = None, is_admin: bool = False, workspace_id=None):
     """Execute a predefined multi-collection aggregation pipeline tool."""
     action = plan.get("action")
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
 
     if action == "logged_time":
         person = plan.get("person")
@@ -1402,7 +1402,7 @@ def execute(plan: dict, catalog: dict, source: str, include_logged_time: bool = 
     if workspace_id:
         notes.append("Workspace scope applied: only records of the requested workspace are read.")
     flt = _and_merge(_workspace_filter(name, workspace_id), {"$and": conds} if conds else {})
-    collection = mongo_service.get_db()[name]
+    collection = mongo_service.traced_db()[name]
     total = _count(collection, flt)
     if total == 0 and conds:
         # If querying 'boards' by 'members', fall back to finding boards via assigned 'cards'
@@ -1422,7 +1422,7 @@ def execute(plan: dict, catalog: dict, source: str, include_logged_time: bool = 
                     elif val in ("pending", "in-progress", "open"):
                         card_filter["status"] = {"$nin": ["done", "completed"]}
                 card_filter = _and_merge(_workspace_filter("cards", workspace_id), card_filter)
-                cards = list(mongo_service.get_db()["cards"].find(card_filter, {"board": 1}))
+                cards = list(mongo_service.traced_db()["cards"].find(card_filter, {"board": 1}))
                 board_ids = list({c["board"] for c in cards if c.get("board")})
                 if board_ids:
                     other_conds = [c for c in conds if "members" not in c and "status" not in c]
@@ -1439,7 +1439,7 @@ def execute(plan: dict, catalog: dict, source: str, include_logged_time: bool = 
                 s_val = str(status_f.get("value", "")).strip().lower()
                 card_filter = _and_merge(_workspace_filter("cards", workspace_id),
                                          {"status": re.compile(rf"{re.escape(s_val)}", re.IGNORECASE)})
-                cards = list(mongo_service.get_db()["cards"].find(card_filter, {"board": 1}))
+                cards = list(mongo_service.traced_db()["cards"].find(card_filter, {"board": 1}))
                 board_ids = list({c["board"] for c in cards if c.get("board")})
                 if board_ids:
                     other_conds = [c for c in conds if "status" not in c]
@@ -1649,7 +1649,7 @@ def _workspace_filter(name: str, workspace_id, db=None):
     """
     if not workspace_id:
         return None
-    db = mongo_service.get_db() if db is None else db
+    db = mongo_service.traced_db() if db is None else db
     ws_variants = _id_variants([str(workspace_id)])
     if name == "workspaces":
         return {"_id": {"$in": ws_variants}}
@@ -1753,7 +1753,7 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
         return None
     if personal:
         user_ids = _id_variants([current_user_id])
-        person = mongo_service.get_db()["users"].find_one(
+        person = mongo_service.traced_db()["users"].find_one(
             {"_id": {"$in": user_ids}}, {"name": 1, "firstName": 1, "lastName": 1}
         )
         person_name = (person or {}).get("name") or " ".join(filter(None, (
@@ -1764,7 +1764,7 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
     if not user_ids:
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing = set(db.list_collection_names())
     ids = _id_variants(user_ids)
     u_doc = db["users"].find_one({"_id": {"$in": ids}}, {"name": 1, "firstName": 1, "lastName": 1})
@@ -2232,7 +2232,7 @@ def _workspace_now(workspace_id=None, db=None):
     now = timezone.now()
     if workspace_id:
         try:
-            db = mongo_service.get_db() if db is None else db
+            db = mongo_service.traced_db() if db is None else db
             workspace = db["workspaces"].find_one(
                 {"_id": {"$in": _id_variants([str(workspace_id)])}}, {"timezone": 1})
             if workspace and workspace.get("timezone"):
@@ -2605,7 +2605,7 @@ def _logged_time_person_candidate(question: str):
             if cand_lower in {"my", "mine", "myself", "me"}:
                 return None
             try:
-                db = mongo_service.get_db()
+                db = mongo_service.traced_db()
                 if db["boards"].find_one({"name": {"$regex": f"^{re.escape(candidate)}$", "$options": "i"}}):
                     continue
                 # A board label may be a near miss when the loose person parser
@@ -2634,7 +2634,7 @@ def _logged_time_project_candidate(question: str, person_name: str = None):
         candidate = re.sub(r"^(?:the\s+)?(?:project|board|task|card)\s+", "", raw, flags=re.IGNORECASE)
         candidate_stripped = re.sub(r"\s+(?:project|board|task|card)$", "", candidate, flags=re.IGNORECASE).strip(" .'-")
         try:
-            db = mongo_service.get_db()
+            db = mongo_service.traced_db()
             if db["boards"].find_one({"name": {"$regex": f"^{re.escape(candidate)}$", "$options": "i"}}):
                 pass
             else:
@@ -2643,7 +2643,7 @@ def _logged_time_project_candidate(question: str, person_name: str = None):
             candidate = candidate_stripped
         candidate = re.sub(r"\s+(?:me|mein|par|pe|ka|ki|ke)$", "", candidate, flags=re.IGNORECASE).strip(" .'-")
         try:
-            db = mongo_service.get_db()
+            db = mongo_service.traced_db()
             matched_b = db["boards"].find_one({"name": {"$regex": f"^{re.escape(candidate)}$", "$options": "i"}})
             if matched_b:
                 return matched_b.get("name") or candidate
@@ -2694,7 +2694,7 @@ def _sanitize_ids(text: str) -> str:
     found_ids = list(set(_HEX24_STANDALONE.findall(text)))
     if found_ids:
         try:
-            db = mongo_service.get_db()
+            db = mongo_service.traced_db()
             candidates = []
             for sid in found_ids:
                 candidates.append(sid)
@@ -2886,7 +2886,7 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
     if re.search(r"\b(?:task\s+called|card\s+called|project\s+called|board\s+called)\b", text, re.IGNORECASE):
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing = set(db.list_collection_names())
     if "attendancedays" not in existing:
         return ExactResult(
@@ -3225,7 +3225,7 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
     if re.search(r"\b(?:leave\s+(?:board|project)|project\s+called\s+leave)\b", text, re.IGNORECASE):
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing = set(db.list_collection_names())
     if "leaverequests" not in existing:
         return None
@@ -3640,7 +3640,7 @@ def _leave_time_answer(question: str, history: list = None, current_user_id: str
     period = _extract_period(text, workspace_id=workspace_id)
     target_date = None if period is not None else target_date
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     person_name, person_ids = None, []
     if personal:
         person_ids = _id_variants([current_user_id])
@@ -4126,7 +4126,7 @@ def _extract_team_target(question: str) -> str | None:
         "that project", "this card", "this task", "the project", "the task", "assigned tasks",
         "assigned task", "these tasks", "those tasks", "work"
     }
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     for pat in _TEAM_TARGET_PATTERNS:
         m = pat.search(clean_q)
         if m:
@@ -4206,7 +4206,7 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
     if not _TEAM_INTENT_PATTERN.search(text) and not is_assignee_count_question(text):
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing = set(db.list_collection_names())
     if "boards" not in existing and "cards" not in existing:
         return None
@@ -4462,7 +4462,7 @@ def _mentions_self(text: str, user_id: str) -> bool:
     """True when a logged-time question refers to the signed-in account itself."""
     if not user_id:
         return False
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     names = _logged_time_user_names(db, _id_variants([user_id]))
     current_user_name = next(iter(names.values()), None) if names else None
     return bool(user_id and authorization_service.mentions_current_user(text, user_id, current_user_name))
@@ -4555,7 +4555,7 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
     )
     extremum = "least" if min_pat.search(scope_text) else "most" if max_pat.search(scope_text) else None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     person_name, person_ids = None, []
     if personal:
         person_ids = _id_variants([current_user_id])
@@ -4941,7 +4941,7 @@ def _leave_types_answer(question: str, workspace_id: str = None):
     if not _LEAVE_TYPES_PATTERN.search(text):
         return None
 
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing = set(db.list_collection_names())
     types_list = []
     if "leavetypes" in existing:
@@ -4986,7 +4986,7 @@ def _leave_types_answer(question: str, workspace_id: str = None):
 
 def _logged_time_for_project(project_filter: str):
     """Return exact logged-time totals for every contributor on a named project."""
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     collections = set(db.list_collection_names())
     if "boards" not in collections:
         return None
@@ -5167,7 +5167,7 @@ def _logged_time_by_project(question: str, history: list = None, current_user_id
         return None
     if personal:
         user_ids = _id_variants([current_user_id])
-        user = mongo_service.get_db()["users"].find_one(
+        user = mongo_service.traced_db()["users"].find_one(
             {"_id": {"$in": user_ids}}, {"name": 1, "firstName": 1, "lastName": 1}
         )
         person_name = (user or {}).get("name") or " ".join(filter(None, (
@@ -5190,7 +5190,7 @@ def _logged_time_by_project(question: str, history: list = None, current_user_id
             notes=[f"No matching user was found for {person_name}."], timings={"db": 0},
         )
     user_id_strings = {str(value) for value in user_ids}
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing_collections = set(db.list_collection_names())
     project_filter_match = re.search(r"\bin\s+(.+?)(?=[?.!,]|$)", scope_question, re.IGNORECASE)
     project_filter = project_filter_match.group(1).strip() if project_filter_match else None
@@ -5302,7 +5302,7 @@ def _logged_time_by_project(question: str, history: list = None, current_user_id
 
 def _project_team_details(result: ExactResult):
     """Enrich matched project rows with exact linked people and work-item counts."""
-    db = mongo_service.get_db()
+    db = mongo_service.traced_db()
     existing_collections = set(db.list_collection_names())
     for record in result.records:
         board = mongo_service.get_document("boards", record["document_id"])

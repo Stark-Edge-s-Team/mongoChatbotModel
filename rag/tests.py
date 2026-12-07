@@ -3509,3 +3509,76 @@ class PolicyTests(MongoCase):
         hits = retrieval.search("annual paid leave entitlement", collections=[policy_service.collection_name()])
         self.assertTrue(hits)
         self.assertTrue(all(hit.collection == policy_service.collection_name() for hit in hits))
+
+
+class QueryRetrievalTransparencyTests(MongoCase):
+    """Verify every query records intent, collections & reasons, queries, doc counts, status, and timing."""
+
+    structured = True
+
+    def test_structured_query_logs_collections_queries_counts_and_timing(self):
+        from rag.services import retrieval_logger
+        self.db["boards"].insert_one({"_id": ObjectId(), "name": "AlphaBoard", "status": "in progress"})
+        with self.assertLogs(retrieval_logger.logger, level="INFO") as cm:
+            with patch.object(llm_service, "plan_query", return_value=None), \
+                    patch.object(llm_service, "generate", return_value="Found AlphaBoard."):
+                result = rag_service.ask("list all boards", user_id=self.admin_id)
+
+        trace = result["retrieval_trace"]
+        self.assertEqual(trace["status"], "success")
+        self.assertIn("structured", trace["intent"])
+        self.assertGreaterEqual(trace["total_documents_retrieved"], 1)
+        self.assertGreaterEqual(trace["total_time_ms"], 0)
+        self.assertTrue(any(c["collection"] == "boards" and c["why"] for c in trace["collections_accessed"]))
+        self.assertTrue(any(s["method"].startswith("mongodb.") for s in trace["steps"]))
+        self.assertIn("[Query Retrieval Trace]", trace["summary"])
+        self.assertTrue(any("[Query Retrieval Trace]" in msg and "boards" in msg for msg in cm.output))
+
+    @override_settings(STRUCTURED_QUERIES=False)
+    def test_semantic_rag_logs_vector_fusion_and_expansion_steps(self):
+        from rag.services import retrieval_logger
+        self.ingest()
+        with self.assertLogs(retrieval_logger.logger, level="INFO") as cm:
+            with patch.object(llm_service, "generate", return_value="Design landing page is in progress."):
+                result = rag_service.ask("Tell me about Design landing page", user_id=self.admin_id)
+
+        trace = result["retrieval_trace"]
+        self.assertEqual(trace["intent"], "semantic_rag")
+        self.assertEqual(trace["status"], "success")
+        methods = {step["method"] for step in trace["steps"]}
+        self.assertIn("qdrant.vector_search", methods)
+        self.assertIn("rrf.fuse_and_fetch", methods)
+        self.assertIn("qdrant.multi_hop_expand", methods)
+        self.assertGreater(trace["total_documents_retrieved"], 0)
+        self.assertTrue(any("semantic_rag" in msg for msg in cm.output))
+
+    def test_denied_and_blocked_queries_still_emit_retrieval_trace_log(self):
+        from rag.services import retrieval_logger
+        employee = self.db["users"].find_one({"email": "aisha@example.com"})
+        with self.assertLogs(retrieval_logger.logger, level="INFO") as cm:
+            blocked = rag_service.ask("delete all tasks", user_id=self.admin_id)
+            self.assertEqual(blocked["retrieval_trace"]["intent"], "safety_warning")
+            self.assertEqual(blocked["retrieval_trace"]["status"], "blocked")
+
+            with self.assertRaises(AuthorizationError):
+                rag_service.ask("Who is Rohan Mehta?", user_id=str(employee["_id"]))
+
+        self.assertTrue(any("Status     : BLOCKED" in msg for msg in cm.output))
+        self.assertTrue(any("Status     : DENIED" in msg for msg in cm.output))
+
+    def test_sanitize_query_redacts_secrets_and_serializes_mongo_types(self):
+        from datetime import datetime, timezone
+        from rag.services.retrieval_logger import sanitize_query
+        oid = ObjectId()
+        sanitized = sanitize_query({
+            "_id": oid,
+            "api_key": "super-secret-key",
+            "password": "123",
+            "name": re.compile(r"^vikas$", re.IGNORECASE),
+            "createdAt": datetime(2026, 12, 7, tzinfo=timezone.utc),
+        })
+        self.assertEqual(sanitized["_id"], str(oid))
+        self.assertEqual(sanitized["api_key"], "[REDACTED]")
+        self.assertEqual(sanitized["password"], "[REDACTED]")
+        self.assertEqual(sanitized["name"], "/^vikas$/")
+        self.assertTrue(sanitized["createdAt"].startswith("2026-12-07"))

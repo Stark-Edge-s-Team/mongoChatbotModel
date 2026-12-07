@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from django.utils.decorators import sync_and_async_middleware
 
+from .services import retrieval_logger
+
 logger = logging.getLogger("rag.http")
 
 
@@ -23,18 +25,26 @@ def request_log_middleware(get_response):
         async def middleware(request):
             started = perf_counter()
             request.request_id = uuid4().hex
-            response = await get_response(request)
-            if request.method == "HEAD" and hasattr(response, "content"):
-                response.content = b""
-            _log(request, response, started)
-            return response
+            req_token = retrieval_logger.set_request_id(request.request_id)
+            try:
+                response = await get_response(request)
+                if request.method == "HEAD" and hasattr(response, "content"):
+                    response.content = b""
+                _log(request, response, started)
+                return response
+            finally:
+                retrieval_logger.reset_request_id(req_token)
     else:
         def middleware(request):
             started = perf_counter()
             request.request_id = uuid4().hex
-            response = get_response(request)
-            if request.method == "HEAD" and hasattr(response, "content"):
-                response.content = b""
-            _log(request, response, started)
-            return response
+            req_token = retrieval_logger.set_request_id(request.request_id)
+            try:
+                response = get_response(request)
+                if request.method == "HEAD" and hasattr(response, "content"):
+                    response.content = b""
+                _log(request, response, started)
+                return response
+            finally:
+                retrieval_logger.reset_request_id(req_token)
     return middleware

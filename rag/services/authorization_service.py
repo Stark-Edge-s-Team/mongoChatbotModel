@@ -71,7 +71,7 @@ def mentions_another_user(question: str, user_id: str, current_user_name: str | 
     token_pattern = "|".join(re.escape(token) for token in tokens)
     pattern = rf"(?<!\w)(?:{token_pattern})(?!\w)"
     try:
-        users = mongo_service.get_db()["users"].find(
+        users = mongo_service.traced_db()["users"].find(
             {
                 "_id": {"$nin": _id_values(user_id)},
                 "$or": [{field: {"$regex": pattern, "$options": "i"}} for field in fields],
@@ -142,7 +142,7 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     user_id = user_id.strip()
 
     try:
-        user = mongo_service.get_db()["users"].find_one(
+        user = mongo_service.traced_db()["users"].find_one(
             {"_id": {"$in": _id_values(user_id)}},
             {"_id": 1, "role": 1, "email": 1, "name": 1, "fullName": 1, "full_name": 1,
              "displayName": 1, "display_name": 1, "firstName": 1, "first_name": 1,
@@ -175,7 +175,7 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     if last_workspace:
         sid = str(last_workspace)
         try:
-            workspace = mongo_service.get_db()["workspaces"].find_one(
+            workspace = mongo_service.traced_db()["workspaces"].find_one(
                 {"_id": {"$in": [sid, ObjectId(sid) if len(sid) == 24 else sid]}}
             )
             if workspace:
@@ -190,9 +190,9 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     if not workspace_id:
         raise AuthorizationError("Select a workspace before accessing company data.")
     if workspace_id is not None:
-        workspace_id = _validate_workspace(mongo_service.get_db(), workspace_id)
+        workspace_id = _validate_workspace(mongo_service.traced_db(), workspace_id)
         if not is_admin:
-            _verify_workspace_membership(mongo_service.get_db(), user, workspace_id)
+            _verify_workspace_membership(mongo_service.traced_db(), user, workspace_id)
 
     if is_admin:
         ids = _workspace_scoped_ids(workspace_id)
