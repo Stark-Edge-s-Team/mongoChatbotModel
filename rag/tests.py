@@ -3582,3 +3582,59 @@ class QueryRetrievalTransparencyTests(MongoCase):
         self.assertEqual(sanitized["password"], "[REDACTED]")
         self.assertEqual(sanitized["name"], "/^vikas$/")
         self.assertTrue(sanitized["createdAt"].startswith("2026-12-07"))
+
+    @override_settings(STRUCTURED_QUERIES=False)
+    def test_unanswerable_query_and_failed_retrieval_emit_single_trace(self):
+        from rag.services import retrieval_logger
+        from rag.services.exceptions import LLMError
+
+        with self.assertLogs(retrieval_logger.logger, level="INFO") as cm:
+            with patch.object(rag_service.retrieval, "search", return_value=[]):
+                no_data = rag_service.ask("What is the secret unicorn policy?", user_id=self.admin_id)
+            self.assertEqual(no_data["retrieval_trace"]["status"], "no_data")
+
+            with patch.object(rag_service.retrieval, "search", side_effect=LLMError("upstream down")):
+                with self.assertRaises(LLMError):
+                    rag_service.ask("Tell me about AlphaBoard", user_id=self.admin_id)
+
+        self.assertEqual(len(cm.output), 2)
+        self.assertIn("Status     : NO_DATA", cm.output[0])
+        self.assertIn("Status     : ERROR", cm.output[1])
+        self.assertIn("Error      : upstream down", cm.output[1])
+
+    def test_ask_endpoint_pre_ask_auth_failure_and_success_log_request_id(self):
+        from types import SimpleNamespace
+        from django.test import Client
+        from rag.services import chat_memory, retrieval_logger
+
+        client = Client()
+        with self.assertLogs(retrieval_logger.logger, level="INFO") as cm:
+            with override_settings(CHAT_JWT_SECRET="", RATE_LIMIT_ENABLED=False):
+                denied = client.post(
+                    "/api/v1/ask/",
+                    data=json.dumps({"question": "list all boards", "user_id": self.admin_id}),
+                    content_type="application/json",
+                )
+            self.assertEqual(denied.status_code, 401)
+            with override_settings(RATE_LIMIT_ENABLED=False), \
+                    patch.object(chat_memory, "save_exchange", return_value=SimpleNamespace(pk=1)):
+                ok = client.post(
+                    "/api/v1/ask/",
+                    data=json.dumps({"question": "hi"}),
+                    content_type="application/json",
+                )
+            self.assertEqual(ok.status_code, 200)
+
+        self.assertEqual(len(cm.output), 2)
+        self.assertIn("Status     : DENIED", cm.output[0])
+        self.assertIn("req=", cm.output[0])
+        self.assertNotIn("req=-", cm.output[0])
+        self.assertIn("Status     : SUCCESS", cm.output[1])
+        self.assertNotIn("req=-", cm.output[1])
+
+    def test_retrieval_trace_logger_configured_for_production_console(self):
+        import logging
+        lg = logging.getLogger("rag.retrieval_trace")
+        self.assertFalse(lg.propagate)
+        self.assertLessEqual(lg.getEffectiveLevel(), logging.INFO)
+        self.assertTrue(any(isinstance(h, logging.StreamHandler) for h in lg.handlers))

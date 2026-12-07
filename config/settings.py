@@ -203,8 +203,18 @@ LOGGING = {
     "formatters": {"std": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
     "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "std"}},
     "root": {"handlers": ["console"], "level": os.getenv("LOG_LEVEL", "INFO")},
-    "loggers": {"httpx": {"level": "WARNING"}, "httpcore": {"level": "WARNING"},
-                "urllib3": {"level": "WARNING"}, "huggingface_hub": {"level": "WARNING"}},
+    "loggers": {
+        "httpx": {"level": "WARNING"},
+        "httpcore": {"level": "WARNING"},
+        "urllib3": {"level": "WARNING"},
+        "huggingface_hub": {"level": "WARNING"},
+        # Always emit retrieval transparency traces at INFO without duplicating to root.
+        "rag.retrieval_trace": {
+            "handlers": ["console"],
+            "level": os.getenv("RETRIEVAL_TRACE_LOG_LEVEL", "INFO"),
+            "propagate": False,
+        },
+    },
 }
 
 # ----------------------------------------------------------------- MongoDB

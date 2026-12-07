@@ -11,9 +11,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import api_serializers
-from .services import authorization_service, chat_memory, ingestion_service, rag_service, token_service
+from .services import authorization_service, chat_memory, ingestion_service, rag_service, retrieval_logger, token_service
 from .services.anonymous_session import get_chat_owner
-from .services.exceptions import AuthError, ChatbotError, InvalidRequestError
+from .services.exceptions import AuthError, AuthorizationError, ChatbotError, InvalidRequestError
 
 
 def _error_response(exc):
@@ -63,6 +63,7 @@ class AskView(APIView):
         serializer = api_serializers.AskRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        ask_invoked = False
         try:
             token_user_id, resolved_scope = _validate_user_token(
                 request, data.get("user_id"), data.get("email"), data.get("workspace_id") or None,
@@ -105,6 +106,7 @@ class AskView(APIView):
                     )
                 service_edit_index = edit_index - offset if settings.CHAT_CONTEXT_ENABLED else None
 
+            ask_invoked = True
             result = rag_service.ask(
                 data["question"],
                 top_k=data.get("top_k"),
@@ -133,6 +135,19 @@ class AskView(APIView):
                 "session_id": str(session.pk),
             })
         except ChatbotError as exc:
+            if not ask_invoked:
+                trace, token = retrieval_logger.start_trace(
+                    operation="ask",
+                    question=str(data.get("question") or ""),
+                    user_id=str(data.get("user_id") or "") or None,
+                    workspace_id=str(data.get("workspace_id") or "") or None,
+                )
+                status_label = "denied" if isinstance(exc, (AuthError, AuthorizationError)) else "error"
+                retrieval_logger.set_intent(
+                    "auth_rejected" if status_label == "denied" else "request_error",
+                    "Rejected in AskView before retrieval",
+                )
+                retrieval_logger.finish_trace(trace, token, status=status_label, error_message=exc.message)
             return _error_response(exc)
 
 
