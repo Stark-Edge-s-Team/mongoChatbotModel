@@ -3,7 +3,7 @@ Universal MongoDB document -> natural-language converter. Works with ANY schema.
 
     ObjectId       -> "User: Aisha Khan (ID: 65a...)"   (name filled in when the reference resolves)
     unresolved id  -> "Workspace ID: 65a..."
-    datetime       -> "August 12, 2026 06:38 UTC"
+    datetime       -> "August 12, 2026 12:08 IST"
     list           -> "Tags: a, b, c"
     nested object  -> recursive: "Settings Notifications Email: Yes"
     sensitive      -> skipped (password, token, secret, ...), also empty values, binary data

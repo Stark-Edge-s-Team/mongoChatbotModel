@@ -2,11 +2,12 @@ from django.contrib.auth import authenticate
 from django.urls import path, re_path
 from bson import ObjectId
 from bson.errors import InvalidId
-from rest_framework import status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 
+from . import api_serializers
+from .api_errors import api_error_response
 from .services import authorization_service, mongo_service, token_service
 from .services.exceptions import AuthError, AuthorizationError, ChatbotError
 
@@ -42,27 +43,29 @@ class LoginView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
-        username = request.data.get("username") or request.data.get("email")
-        password = request.data.get("password")
+        serializer = api_serializers.LoginRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        username = serializer.validated_data["username"]
+        password = serializer.validated_data["password"]
         user = authenticate(request, username=username, password=password)
         if not user:
-            return Response({"success": False, "error": "Invalid credentials"}, status=401)
+            return api_error_response(AuthError("Invalid email or password."), request)
         email = (user.email or (username if "@" in str(username or "") else "")).strip()
         if not email:
-            return Response({"success": False, "error": "The account is not linked to a company profile."},
-                            status=status.HTTP_403_FORBIDDEN)
+            return api_error_response(
+                AuthorizationError("This account is not linked to a company profile."), request)
         try:
             import re
             matches = list(mongo_service.get_db()["users"].find(
                 {"email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}}).limit(2))
             if len(matches) != 1:
-                return Response({"success": False, "error": "The account could not be uniquely matched to a company profile."},
-                                status=status.HTTP_403_FORBIDDEN)
+                return api_error_response(
+                    AuthorizationError("The account could not be uniquely matched to a company profile."), request)
             mongo_user = matches[0]
             scope = authorization_service.resolve_scope(str(mongo_user["_id"]), email=email)
             token = token_service.issue_chat_token(mongo_user, workspace_id=scope.workspace_id)
         except ChatbotError as exc:
-            return Response({"success": False, "error": exc.message}, status=exc.status_code)
+            return api_error_response(exc, request)
         return Response({
             "success": True,
             "token": token,
@@ -91,7 +94,7 @@ class MeView(APIView):
                 "workspace_id": scope.workspace_id,
             }})
         except ChatbotError as exc:
-            return Response({"success": False, "error": exc.message}, status=exc.status_code)
+            return api_error_response(exc, request)
 
 
 class RefreshView(APIView):
@@ -99,8 +102,10 @@ class RefreshView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        serializer = api_serializers.RefreshRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
-            claims = token_service.decode_chat_token(str(request.data.get("refresh", "")))
+            claims = token_service.decode_chat_token(serializer.validated_data["refresh"])
             if claims.get("type") != "refresh":
                 raise AuthError("A valid refresh token is required.")
             user_id = token_service.user_id_from_claims(claims)
@@ -113,7 +118,7 @@ class RefreshView(APIView):
             return Response({"token": token_service.issue_chat_token(
                 user, token_type="access", workspace_id=scope.workspace_id)})
         except ChatbotError as exc:
-            return Response({"error": exc.message}, status=exc.status_code)
+            return api_error_response(exc, request)
 
 
 urlpatterns = [

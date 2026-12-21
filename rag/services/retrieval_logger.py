@@ -10,7 +10,7 @@ Tracks, for every user query:
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
 import logging
 import re
@@ -72,6 +72,49 @@ def reset_request_id(token) -> None:
 
 def get_request_id() -> str | None:
     return _REQUEST_ID.get()
+
+
+def log_diagnostic(target_logger, level, event: str, component: str, error_code: str,
+                   exc: Exception = None) -> None:
+    """Emit bounded diagnostics without exception text, request content, or stack traces."""
+    target_logger.log(
+        level,
+        "event=%s component=%s timestamp=%s request_id=%s error_code=%s exception_type=%s",
+        event,
+        component,
+        datetime.now(timezone.utc).isoformat(),
+        get_request_id() or "unknown",
+        error_code,
+        type(exc).__name__ if exc is not None else "unknown",
+    )
+
+
+def log_dependency_metric(component: str, operation: str, duration_ms: float,
+                          status: str, **values) -> None:
+    """Log bounded dependency/cache metrics without query text or provider errors."""
+    allowed_values = {
+        "provider", "model", "input_tokens", "output_tokens", "total_tokens",
+        "cache_name", "hit",
+    }
+    fields = {
+        key: value for key, value in values.items()
+        if key in allowed_values and value is not None
+    }
+    suffix = " ".join(
+        f"{key}={re.sub(r'[^A-Za-z0-9._:/-]', '_', str(value))[:80]}"
+        for key, value in sorted(fields.items())
+    )
+    logger.log(
+        logging.ERROR if status == "error" else logging.INFO,
+        "event=dependency_metric component=%s operation=%s status=%s duration_ms=%.2f "
+        "request_id=%s%s",
+        component,
+        operation,
+        status,
+        max(0.0, float(duration_ms)),
+        get_request_id() or "unknown",
+        f" {suffix}" if suffix else "",
+    )
 
 
 def get_active_trace() -> "QueryTrace | None":
@@ -179,6 +222,8 @@ class QueryTrace:
             "duration_ms": round(float(duration_ms), 2),
             "status": status,
         })
+        if method.startswith("qdrant."):
+            log_dependency_metric("qdrant", method, duration_ms, status)
 
     def flush_open_cursors(self) -> None:
         for cursor in list(self._open_cursors):
@@ -445,9 +490,23 @@ def finish_trace(trace: QueryTrace, token, status: str = "success", error_messag
         trace.error_message = error_message
     summary = trace.to_dict()
     try:
-        logger.info("\n%s", summary["summary"])
-    except Exception:
-        logger.exception("Failed to emit query_retrieval_trace log")
+        level = logging.ERROR if status == "error" else logging.WARNING if status == "denied" else logging.INFO
+        logger.log(
+            level,
+            "event=retrieval_trace component=retrieval timestamp=%s request_id=%s trace_id=%s "
+            "operation=%s status=%s intent=%s collection_count=%d documents=%d duration_ms=%.2f "
+            "error_code=%s",
+            datetime.now(timezone.utc).isoformat(),
+            trace.request_id or "unknown",
+            trace.trace_id,
+            trace.operation,
+            status,
+            trace.intent,
+            len(summary["collections_accessed"]),
+            summary["total_documents_retrieved"],
+            summary["total_time_ms"],
+            error_message or "-",
+        )
     finally:
         _ACTIVE_TRACE.reset(token)
     return summary

@@ -28,10 +28,7 @@ _index = None
 
 def current_version() -> str:
     """Read the Qdrant revision marker so writes invalidate answer caches across workers."""
-    try:
-        return f"{settings.QDRANT_COLLECTION}:{embedding_store.revision()}"
-    except Exception:
-        return "unavailable"
+    return f"{settings.QDRANT_COLLECTION}:{embedding_store.revision()}"
 
 
 def rebuild_index() -> VectorIndex:
@@ -56,10 +53,13 @@ def get_index() -> VectorIndex:
         raise VectorStoreError(MISSING)
     embedding_store.ensure_indexes()
     if _index is None:
+        count = embedding_store.count()
+        if count == 0:
+            raise VectorStoreError(MISSING)
         _index = VectorIndex()
         models = embedding_store.distinct_models()
         _index.model = models[0] if len(models) == 1 else settings.EMBEDDING_MODEL_ID
-        _index.ids = range(embedding_store.count())
+        _index.ids = range(count)
     return _index
 
 

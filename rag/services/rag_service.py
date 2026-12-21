@@ -12,16 +12,55 @@ import re
 import time
 from html import unescape
 from urllib.parse import urlparse
+from pymongo.errors import PyMongoError
 
 from django.conf import settings
+from django.db import DatabaseError, connection
+
+import contextvars
 
 from . import (action_guard, cache_service, embedding_service, embedding_store, llm_service, retrieval,
                chat_memory, mem0_memory, mongo_service, retrieval_logger, structured_query, vector_index,
-               query_correction, authorization_service, policy_service)
-from .exceptions import AuthorizationError, ChatbotError, InvalidRequestError, LLMError
+               query_correction, authorization_service, policy_service, nlu as nlu_service)
+
+_current_nlu = contextvars.ContextVar("current_nlu", default=None)
+
+
+def _nlu_understand(question: str, history=None):
+    """Deterministic NLU parse, or None when disabled/unavailable (legacy path)."""
+    if not getattr(settings, "NLU_ENABLED", True):
+        return None
+    extra_vocab = None
+    try:
+        extra_vocab = query_correction._load_vocabulary()[0]
+    except Exception:
+        extra_vocab = None
+    try:
+        return nlu_service.understand(
+            question, history=history,
+            aliases=getattr(settings, "COLLECTION_ALIASES", None),
+            extra_vocab=extra_vocab)
+    except Exception:
+        logger.warning("event=nlu_failed component=nlu", exc_info=True)
+        return None
+
+
+def streaming_enabled() -> bool:
+    """CHATBOT_STREAMING_ENABLED, read per request so the mode can be toggled live via settings."""
+    return bool(getattr(settings, "CHATBOT_STREAMING_ENABLED", False))
+
+
+from .exceptions import (
+    AuthorizationError,
+    ChatbotError,
+    ConfigError,
+    InvalidRequestError,
+    LLMError,
+    MongoServiceError,
+)
 from .llm_service import NOT_FOUND_ANSWER
 from .structured_query import _sanitize_ids, _HEX24_STANDALONE
-from .document_converter import strip_html as _strip_html, redact_sensitive_text, HEX24
+from .document_converter import strip_html as _strip_html, redact_sensitive_text, HEX24, _CREDENTIAL_LINE
 from .document_converter import pick_display_name
 
 logger = logging.getLogger(__name__)
@@ -207,6 +246,14 @@ def check_company_identity(question: str, scope) -> str | None:
         return None
     if not COMPANY_IDENTITY_PATTERNS.search(question):
         return None
+    # Do not hijack data questions that merely mention "my workspace"
+    # (for example, "show leave requests in my workspace").
+    if re.search(
+        r"\b(?:leave|leaves|vacation|time\s*off|attendance|timesheets?|logged\s*time|"
+        r"tasks?|cards?|boards?|projects?|tickets?|bugs?)\b",
+        question, re.IGNORECASE,
+    ):
+        return None
     if scope.user_id.startswith("guest:"):
         return None
 
@@ -259,9 +306,10 @@ def check_company_identity(question: str, scope) -> str | None:
             if not company:
                 company = workspace.get("name") or workspace.get("project") or "Unknown company"
             return f"{person_name}'s company is {company}."
-        except Exception as exc:
-            logger.warning("Company lookup failed for %s: %s", person_name, exc)
-            return f"I couldn't look up the company for '{person_name}'."
+        except (PyMongoError, ConfigError, MongoServiceError) as exc:
+            logger.warning("event=company_lookup_failed component=identity_lookup exception_type=%s",
+                           type(exc).__name__)
+            raise MongoServiceError("Could not verify the requested company information.") from exc
 
     # "my company" / "my workspace" questions.
     if not scope.user_company:
@@ -833,7 +881,109 @@ def _clean_html_text(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def _exact_answer(question: str, exact, history=None, memory_context: str = "") -> dict:
+class _StreamCancelled(Exception):
+    """Raised by the SSE sink after a client disconnect; aborts generation in the worker thread."""
+
+
+_HEX_USER_PHRASE_RE = re.compile(r'(?:the\s+)?user\s+(?:with\s+)?(?:ID|id|Id):?\s*[0-9a-fA-F]{24}\b', re.IGNORECASE)
+_HEX_USER_ID_RE = re.compile(r'(?:the\s+)?user\s+ID:?\s*[0-9a-fA-F]{24}\b', re.IGNORECASE)
+_HEX_ID_RE = re.compile(r'(?:(?:ID|id|Id):?\s*)?[0-9a-fA-F]{24}\b')
+
+
+def _stream_safe_segment(text: str) -> str:
+    """Preview scrub for one complete line: same credential/hex rules as the final answer.
+
+    The final stored answer still goes through the full _sanitize_ids (incl. DB name
+    resolution); this only guarantees a streamed preview never shows a credential
+    line or a 24-char hex ID. The client's `done` event carries the authoritative text.
+    """
+    text = redact_sensitive_text(text)
+    text = _HEX_USER_PHRASE_RE.sub('a team member', text)
+    text = _HEX_USER_ID_RE.sub('a team member', text)
+    return _HEX_ID_RE.sub('', text)
+
+
+_CREDENTIAL_HINT_RE = re.compile(
+    r"(password|passwd|passcode|secret|api[ _-]?key|access[ _-]?token|refresh[ _-]?token|bearer|private[ _-]?key)",
+    re.IGNORECASE)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+class _StreamSanitizer:
+    """Holdback sink adapter: complete lines always emit; long partial lines emit a
+    safe prefix so single-paragraph answers still stream gradually.
+
+    A mid-line prefix is withheld when the current line looks like a credential
+    assignment, and the cut is walked back out of any 24-char hex run, so a
+    credential value or hex ID split across provider chunks is never emitted
+    half-scrubbed. The trailing tail is flushed by finish() after the same checks.
+    """
+
+    _HOLDBACK = 48
+
+    def __init__(self, sink):
+        self._sink = sink
+        self._buffer = ""
+        self._line_prefix = ""   # raw text already emitted for the current line
+        self.emitted_any = False
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._buffer += chunk
+        cut = self._buffer.rfind("\n") + 1
+        if cut > 0:
+            segment, self._buffer = self._buffer[:cut], self._buffer[cut:]
+            self._emit(segment)
+        if len(self._buffer) > self._HOLDBACK and not self._current_line_risky():
+            cut = len(self._buffer) - self._HOLDBACK
+            while 0 < cut < len(self._buffer) and self._buffer[cut - 1] in _HEX_CHARS \
+                    and self._buffer[cut] in _HEX_CHARS:
+                cut -= 1
+            if cut > 0:
+                segment, self._buffer = self._buffer[:cut], self._buffer[cut:]
+                self._emit(segment)
+
+    def _current_line_risky(self) -> bool:
+        line = self._line_prefix + self._buffer
+        return bool(_CREDENTIAL_HINT_RE.search(line) or _CREDENTIAL_LINE.search(line))
+
+    def finish(self) -> None:
+        if self._buffer:
+            segment, self._buffer = self._buffer, ""
+            self._emit(segment)
+
+    def _emit(self, segment: str) -> None:
+        combined = self._line_prefix + segment
+        # Continuation of a line whose start was already emitted: suppress the rest
+        # of the line if the combined line is a credential assignment (the part
+        # already shown contains no value yet; the final answer is redacted).
+        suppress = bool(self._line_prefix) and bool(_CREDENTIAL_LINE.search(combined))
+        self._line_prefix = segment.rsplit("\n", 1)[-1] if "\n" in segment else combined
+        if suppress:
+            return
+        trailing_newline = segment.endswith("\n")
+        out = _stream_safe_segment(segment[:-1] if trailing_newline else segment)
+        if trailing_newline:
+            out += "\n"
+        if out:
+            self.emitted_any = True
+            self._sink(out)   # may raise _StreamCancelled after a client disconnect
+
+
+def _stream_generate(question, context, sanitizer: _StreamSanitizer,
+                     max_tokens=None, history=None, memory_context: str = "") -> str:
+    """Accumulate generate_stream() chunks (feeding the sink) and return the full raw answer."""
+    parts = []
+    for piece in llm_service.generate_stream(question, context, max_tokens=max_tokens,
+                                             history=history, memory_context=memory_context):
+        parts.append(piece)
+        sanitizer.feed(piece)
+    sanitizer.finish()
+    return "".join(parts) or NOT_FOUND_ANSWER
+
+
+def _exact_answer(question: str, exact, history=None, memory_context: str = "", stream_sink=None) -> dict:
     """Answer from an exact database query (complete list / exact count)."""
     timings = dict(exact.timings)
     mark = time.perf_counter()
@@ -847,11 +997,19 @@ def _exact_answer(question: str, exact, history=None, memory_context: str = "") 
         # no LLM truncation, no raw URLs.
         answer = _sanitize_ids(_format_board_answer(exact))
     else:
+        sanitizer = _StreamSanitizer(stream_sink) if stream_sink is not None else None
         try:
-            answer = llm_service.generate(question, exact.context, max_tokens=settings.LIST_MAX_TOKENS,
+            if sanitizer is None:
+                answer = llm_service.generate(question, exact.context, max_tokens=settings.LIST_MAX_TOKENS,
+                                              history=history, memory_context=memory_context)
+            else:
+                answer = _stream_generate(question, exact.context, sanitizer,
+                                          max_tokens=settings.LIST_MAX_TOKENS,
                                           history=history, memory_context=memory_context)
         except LLMError as exc:
-            logger.warning("LLM unavailable for an exact result (%s); returning the plain result.", exc.message)
+            if sanitizer is not None and sanitizer.emitted_any:
+                raise   # partial answer already streamed: surface the error instead of a degraded replacement
+            logger.warning("event=exact_answer_degraded component=llm error_code=%s", exc.code)
             answer, degraded = _plain_answer(exact), True
     answer = redact_sensitive_text(_strip_blank_bullet_lines(_sanitize_ids(answer)))
     timings["llm"] = round((time.perf_counter() - mark) * 1000)
@@ -878,6 +1036,7 @@ def ask(
     history=None,
     workspace_id=None,
     resolved_scope=None,
+    stream_sink=None,
 ) -> dict:
     trace, token = retrieval_logger.start_trace(
         operation="ask",
@@ -893,8 +1052,18 @@ def ask(
             question, top_k=top_k, collections=collections, hops=hops,
             session_id=session_id, edit_index=edit_index, user_id=user_id,
             email=email, history=history, workspace_id=workspace_id,
-            resolved_scope=resolved_scope, trace=trace,
+            resolved_scope=resolved_scope, trace=trace, stream_sink=stream_sink,
         )
+        _parsed = _current_nlu.get()
+        if _parsed is not None and isinstance(result, dict):
+            result.setdefault("nlu", {
+                "intent": _parsed.intent,
+                "confidence": _parsed.confidence,
+                "corrections": _parsed.corrections,
+                "resolved": bool(_parsed.resolved_query),
+                "ambiguous": _parsed.ambiguous,
+                "entities": {k: v for k, v in _parsed.entities.items() if v},
+            })
         if result.get("blocked"):
             trace_status = "blocked"
         elif result.get("clarify"):
@@ -904,15 +1073,15 @@ def ask(
         return result
     except AuthorizationError as exc:
         trace_status = "denied"
-        err_msg = exc.message
+        err_msg = exc.code
         raise
     except ChatbotError as exc:
         trace_status = "error"
-        err_msg = exc.message
+        err_msg = exc.code
         raise
     except Exception as exc:
         trace_status = "error"
-        err_msg = f"{type(exc).__name__}: {exc}"
+        err_msg = type(exc).__name__
         raise
     finally:
         summary = retrieval_logger.finish_trace(trace, token, status=trace_status, error_message=err_msg)
@@ -933,6 +1102,7 @@ def _ask_impl(
     workspace_id=None,
     resolved_scope=None,
     trace=None,
+    stream_sink=None,
 ) -> dict:
     question = validate_question(question)
     if trace is not None:
@@ -1019,6 +1189,8 @@ def _ask_impl(
             )
         history = history[:edit_index - history_offset]
     history = _ground_history(history)
+    parsed_nlu = _nlu_understand(question, history)
+    _current_nlu.set(parsed_nlu)
     memory_context = (
         mem0_memory.search(question, scope.chat_owner_id, scope.workspace_id)
         if settings.MEM0_ENABLED else ""
@@ -1039,6 +1211,11 @@ def _ask_impl(
         return result
 
     conversational = check_conversational(question)
+    if conversational is None and parsed_nlu is not None:
+        conversational = check_conversational(parsed_nlu.corrected)
+    if conversational is None and parsed_nlu is not None and parsed_nlu.intent == "greeting":
+        conversational = ("Hello! How can I help you today? You can ask me about employees, workspaces, "
+                          "projects, tasks, departments, or other data in the database.")
     if conversational is not None:
         retrieval_logger.set_intent("conversational", "Matched greeting/capabilities/thanks fast-path")
         result = {
@@ -1080,9 +1257,36 @@ def _ask_impl(
         _remember(session_id, question, result, edit_index, chat_owner_id)
         return result
 
-    query_text = query_correction.normalize_query(question)
-    query_text = query_correction.correct_query(strip_greeting(query_text))
-    query_text = structured_query.normalize_role_lookup_question(query_text)
+    # NLU ambiguity intercept: only follow-up/pronoun ambiguity (legacy
+    # ambiguous-person check above already ran first and is unchanged).
+    if (parsed_nlu is not None and getattr(settings, "NLU_CLARIFY_ENABLED", True)
+            and parsed_nlu.ambiguous and parsed_nlu.is_followup
+            and parsed_nlu.clarification and not parsed_nlu.resolved_query):
+        retrieval_logger.set_intent("clarify_nlu", "NLU detected unresolvable follow-up/pronoun reference")
+        result = {
+            "question": question,
+            "answer": parsed_nlu.clarification,
+            "sources": [],
+            "cached": False,
+            "mode": "clarify",
+            "clarify": True,
+            "timings_ms": {"total": 0},
+        }
+        _remember(session_id, question, result, edit_index, chat_owner_id)
+        return result
+
+    if parsed_nlu is not None:
+        query_text = parsed_nlu.effective_query
+        # Masked fragments only (log**d, log?ged): a trailing sentence "?"
+        # must not trigger legacy corpus correction (it rewrites does->docs).
+        if re.search(r"[*#•]|\w\?\w", query_text):
+            query_text = query_correction.correct_query(query_text)
+        query_text = structured_query.normalize_role_lookup_question(query_text)
+    else:
+        query_text = query_correction.normalize_query(question)
+        query_text = query_correction.correct_query(strip_greeting(query_text))
+        query_text = structured_query.normalize_role_lookup_question(query_text)
+    prefer_semantic = bool(parsed_nlu and parsed_nlu.prefer_semantic)
 
     # Company leave-policy questions are answered deterministically from the
     # official documents in knowledge/policies, so the answer is grounded in the
@@ -1101,38 +1305,125 @@ def _ask_impl(
         return policy_result
 
     top_k = top_k or settings.TOP_K
-    list_mode = bool(settings.LIST_TOP_K) and is_list_question(query_text)
+    list_mode = bool(settings.LIST_TOP_K) and (
+        is_list_question(query_text)
+        or (parsed_nlu is not None and parsed_nlu.intent in {"list", "count", "compare"}))
     if list_mode:
         top_k = max(top_k, settings.LIST_TOP_K)     # never fewer than the user's mode, more for list questions
 
     # Personal work queries are answered directly from MongoDB and are not answer-cached.
     # Resolve them before checking Qdrant's remote revision marker, which is needed only
     # to invalidate cached semantic RAG answers.
-    if not scope.user_id.startswith("guest:"):
+    if not prefer_semantic and not scope.user_id.startswith("guest:"):
         personal_work = structured_query.try_current_user_work(
             query_text, scope.user_id, history=history, user_name=scope.user_name,
             workspace_id=scope.workspace_id, is_admin=scope.is_admin,
         )
         if personal_work is not None:
             retrieval_logger.set_intent("personal_work", f"Matched current-user work handler ({personal_work.collection})")
-            result = _exact_answer(question, personal_work, history, memory_context=memory_context)
+            result = _exact_answer(question, personal_work, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
+    # Leave balances are privacy-sensitive live records; resolve named and personal
+    # requests through the same authorization-aware MongoDB handler before cache/RAG.
+    if (not prefer_semantic and not scope.user_id.startswith("guest:")
+            and structured_query.is_leave_balance_question(query_text)):
+        balance_result = structured_query.try_structured(
+            query_text,
+            history=history,
+            current_user_id=scope.user_id,
+            is_admin=scope.is_admin,
+            restrict_unscoped=True,
+            workspace_id=scope.workspace_id,
+        )
+        if balance_result is not None:
+            retrieval_logger.set_intent(
+                "leave_balance", f"Matched leave balance query ({balance_result.collection})")
+            result = _exact_answer(
+                question, balance_result, history,
+                memory_context=memory_context, stream_sink=stream_sink)
+            _remember(
+                session_id, question, result, edit_index, chat_owner_id,
+                workspace_id=scope.workspace_id)
+            return result
+        retrieval_logger.set_intent(
+            "leave_balance_unavailable", "No exact leave-balance records were available")
+        result = {
+            "question": question,
+            "answer": (
+                "I couldn't find a verified leave balance in the active workspace records. "
+                "Please contact HR if you believe this is incorrect."
+            ),
+            "sources": [],
+            "cached": False,
+            "mode": "exact",
+            "timings_ms": {"total": 0},
+        }
+        _remember(
+            session_id, question, result, edit_index, chat_owner_id,
+            workspace_id=scope.workspace_id)
+        return result
+
     # This negated project-status query must bypass the general answer cache:
     # older cached planner answers may include completed projects.
-    if scope.is_admin and settings.STRUCTURED_QUERIES and not collections:
+    if not prefer_semantic and scope.is_admin and settings.STRUCTURED_QUERIES and not collections:
         uncompleted_projects = structured_query._uncompleted_projects_answer(
             query_text, workspace_id=scope.workspace_id)
         if uncompleted_projects is not None:
             retrieval_logger.set_intent("uncompleted_projects", "Matched negated project-status rule")
-            result = _exact_answer(question, uncompleted_projects, history, memory_context=memory_context)
+            result = _exact_answer(question, uncompleted_projects, history, memory_context=memory_context, stream_sink=stream_sink)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
+    if settings.STRUCTURED_QUERIES and structured_query._USER_JOB_TITLE_RE.search(" ".join((query_text or "").split())):
+        exact_title = structured_query._user_job_title_answer(query_text, workspace_id=scope.workspace_id)
+        if exact_title is not None:
+            retrieval_logger.set_intent("user_job_title", "Matched user job title lookup")
+            result = _exact_answer(question, exact_title, history, memory_context=memory_context, stream_sink=stream_sink)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
+    if settings.STRUCTURED_QUERIES and structured_query._ENTITY_STATUS_RE.fullmatch(" ".join((query_text or "").split())):
+        exact_status = structured_query._entity_status_answer(query_text, workspace_id=scope.workspace_id)
+        if exact_status is not None:
+            retrieval_logger.set_intent("entity_status", "Matched project/task status lookup")
+            result = _exact_answer(question, exact_status, history, memory_context=memory_context, stream_sink=stream_sink)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
+    if settings.STRUCTURED_QUERIES and structured_query._ENTITY_DESCRIPTION_RE.fullmatch(" ".join((query_text or "").split())):
+        exact_desc = structured_query._entity_description_answer(query_text, workspace_id=scope.workspace_id)
+        if exact_desc is not None:
+            retrieval_logger.set_intent("entity_description", "Matched project/task description lookup")
+            result = _exact_answer(question, exact_desc, history, memory_context=memory_context, stream_sink=stream_sink)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
+    if settings.STRUCTURED_QUERIES and (
+        structured_query._PRIORITY_TASK_COUNT_RE.fullmatch(" ".join((query_text or "").split()))
+        or structured_query._ENTITY_PRIORITY_RE.fullmatch(" ".join((query_text or "").split()))
+    ):
+        exact_prio = structured_query._entity_priority_answer(query_text, workspace_id=scope.workspace_id)
+        if exact_prio is not None:
+            retrieval_logger.set_intent("entity_priority", "Matched project/task priority lookup")
+            result = _exact_answer(question, exact_prio, history, memory_context=memory_context, stream_sink=stream_sink)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
+    if settings.STRUCTURED_QUERIES and structured_query._WORK_SESSION_RE.search(" ".join((query_text or "").split())):
+        exact_ws = structured_query._work_session_answer(
+            query_text, current_user_id=scope.user_id, is_admin=scope.is_admin, workspace_id=scope.workspace_id
+        )
+        if exact_ws is not None:
+            retrieval_logger.set_intent("work_sessions", "Matched employee work session lookup")
+            result = _exact_answer(question, exact_ws, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
     # Project type and status filters must be applied against live board records,
     # before a cached or semantic result can return a loosely similar project.
-    if (settings.STRUCTURED_QUERIES and not collections
+    if (not prefer_semantic and settings.STRUCTURED_QUERIES and not collections
             and structured_query.is_project_type_question(query_text)):
         exact_projects = structured_query.try_structured(
             query_text, history=history, current_user_id=scope.user_id,
@@ -1141,7 +1432,7 @@ def _ask_impl(
         )
         if exact_projects is not None:
             retrieval_logger.set_intent("project_type", "Matched project-type structured filter")
-            result = _exact_answer(question, exact_projects, history, memory_context=memory_context)
+            result = _exact_answer(question, exact_projects, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
@@ -1154,7 +1445,13 @@ def _ask_impl(
     history_key = tuple((turn["question"], turn["answer"]) for turn in cache_history)
     cache_key = (scope.cache_key, session_id, normalized_question, top_k, tuple(sorted(collections or [])), hops,
                  history_key, memory_context, vector_index.current_version())
+    cache_started = time.perf_counter()
     cached = _answer_cache.get(cache_key)
+    retrieval_logger.log_dependency_metric(
+        "cache", "lookup", (time.perf_counter() - cache_started) * 1000,
+        "hit" if cached is not None else "miss",
+        cache_name="answer", hit=cached is not None,
+    )
     if cached is not None:
         retrieval_logger.set_intent("cached", "Served from TTL answer cache")
         retrieval_logger.record_event(
@@ -1177,7 +1474,7 @@ def _ask_impl(
     # enforced inside _leave_time_answer: a non-admin account only ever sees its
     # own logged time. Route these before the admin-only structured_candidate check.
     # Also routes superlative leave-count queries ("who takes most leaves").
-    if not scope.user_id.startswith("guest:"):
+    if not prefer_semantic and not scope.user_id.startswith("guest:"):
         if (structured_query._LEAVE_TIME_QUESTION_PATTERN.search(query_text)
                 or structured_query._LEAVE_COUNT_SUPERLATIVE_PATTERN.search(query_text)
                 or structured_query._LEAVE_HISTORY_PATTERN.search(query_text)
@@ -1194,14 +1491,14 @@ def _ask_impl(
             )
             if leave_time_exact is not None:
                 retrieval_logger.set_intent("leave_records", f"Matched leave pattern ({leave_time_exact.collection})")
-                result = _exact_answer(question, leave_time_exact, history, memory_context=memory_context)
+                result = _exact_answer(question, leave_time_exact, history, memory_context=memory_context, stream_sink=stream_sink)
                 _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
                 return result
 
     # Leave types questions (e.g. "types of leaves", "what leave types exist")
     # scan card titles for configured leave types. No privacy restriction needed:
     # this only reports which leave task types exist, not any user's data.
-    if not scope.user_id.startswith("guest:"):
+    if not prefer_semantic and not scope.user_id.startswith("guest:"):
         if structured_query._LEAVE_TYPES_PATTERN.search(query_text):
             leave_types_exact = structured_query.try_structured(
                 query_text, history=history,
@@ -1210,7 +1507,7 @@ def _ask_impl(
             )
             if leave_types_exact is not None:
                 retrieval_logger.set_intent("leave_types", "Matched _LEAVE_TYPES_PATTERN")
-                result = _exact_answer(question, leave_types_exact, history, memory_context=memory_context)
+                result = _exact_answer(question, leave_types_exact, history, memory_context=memory_context, stream_sink=stream_sink)
                 _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
                 return result
 
@@ -1225,7 +1522,7 @@ def _ask_impl(
     if logged_time_question and not scope.is_admin and scope.user_id.startswith("guest:"):
         retrieval_logger.set_intent("logged_time", "Denied guest logged-time query")
         raise AuthorizationError("Guest users are not permitted to view logged‑time information.")
-    if logged_time_question:
+    if logged_time_question and not prefer_semantic:
         exact = structured_query.try_structured(
             query_text,
             history=history,
@@ -1236,7 +1533,7 @@ def _ask_impl(
         )
         if exact is not None:
             retrieval_logger.set_intent("logged_time", f"Matched logged-time query ({exact.collection})")
-            result = _exact_answer(question, exact, history, memory_context=memory_context)
+            result = _exact_answer(question, exact, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
@@ -1246,7 +1543,7 @@ def _ask_impl(
     if attendance_question and not scope.is_admin and scope.user_id.startswith("guest:"):
         retrieval_logger.set_intent("attendance", "Denied guest attendance query")
         raise AuthorizationError("Guest users are not permitted to view attendance information.")
-    if attendance_question:
+    if attendance_question and not prefer_semantic:
         exact = structured_query.try_structured(
             query_text,
             history=history,
@@ -1257,13 +1554,13 @@ def _ask_impl(
         )
         if exact is not None:
             retrieval_logger.set_intent("attendance", f"Matched attendance query ({exact.collection})")
-            result = _exact_answer(question, exact, history, memory_context=memory_context)
+            result = _exact_answer(question, exact, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
     # Project/task team / assignee / member questions ("who is working on ...", "team members of ...", etc.)
     team_question = structured_query.is_team_intent_question(query_text)
-    if team_question:
+    if team_question and not prefer_semantic:
         exact = structured_query.try_structured(
             query_text,
             history=history,
@@ -1274,16 +1571,17 @@ def _ask_impl(
         )
         if exact is not None:
             retrieval_logger.set_intent("team_lookup", f"Matched team/assignee intent ({exact.collection})")
-            result = _exact_answer(question, exact, history, memory_context=memory_context)
+            result = _exact_answer(question, exact, history, memory_context=memory_context, stream_sink=stream_sink)
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
     structured_candidate = (
-        (settings.STRUCTURED_QUERIES or logged_time_question) and (not collections or logged_time_question)
+        not prefer_semantic
+        and (settings.STRUCTURED_QUERIES or logged_time_question) and (not collections or logged_time_question)
         and not _multi_topic_leave_question(query_text) and (scope.embedding_ids is None or scope.is_admin)
         and (logged_time_question or (
             scope.is_admin
-            and (list_mode or structured_query.mentions_collection(query_text)
+            and (settings.LLM_MONGO_QUERY_ENABLED or list_mode or structured_query.mentions_collection(query_text)
                  or structured_query.is_workspace_role_question(query_text)
                  or structured_query.is_person_lookup_question(query_text)
                  or structured_query.is_person_attribute_question(query_text))
@@ -1302,7 +1600,7 @@ def _ask_impl(
                 f"structured_{exact.source}",
                 f"Structured query on '{exact.collection}' ({exact.operation}: {exact.conditions})",
             )
-            result = _exact_answer(question, exact, history, memory_context=memory_context)
+            result = _exact_answer(question, exact, history, memory_context=memory_context, stream_sink=stream_sink)
             if exact.source != "name-match":
                 _answer_cache.set(cache_key, copy.deepcopy(result))
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
@@ -1319,6 +1617,10 @@ def _ask_impl(
         started = now
 
     retrieval_query = query_correction.expand_query(_retrieval_query(query_text, history))
+    if parsed_nlu is not None:
+        _expansion = nlu_service.retrieval_expansion(parsed_nlu.effective_query)
+        if _expansion:
+            retrieval_query = f"{retrieval_query} {_expansion}"
     hits = retrieval.search(retrieval_query, top_k=top_k, collections=collections,
                             allowed_ids=scope.embedding_ids, filter_key=scope.cache_key)
     mark("search")
@@ -1339,8 +1641,37 @@ def _ask_impl(
         _group(hits), _group(related), budget,
         include_logged_time=structured_query.wants_logged_time(question),
     )
-    answer = llm_service.generate(question, context, max_tokens=settings.LIST_MAX_TOKENS if list_mode else None,
+    if stream_sink is not None:
+        # Decide person disambiguation BEFORE generating: streamed text is already
+        # visible and cannot be discarded afterwards (the non-stream path below
+        # keeps its existing post-generation check).
+        preview_sources = _verify_sources(
+            [_source(g) for g in main_done] + [_source(g, related=True) for g in related_done],
+            scope.embedding_ids)
+        distinct_preview = _distinct_person_sources(preview_sources)
+        if structured_query.is_person_lookup_question(query_text) and len(distinct_preview) > 1:
+            result = {
+                "question": question,
+                "answer": _sanitize_ids(_person_disambiguation_answer(distinct_preview)),
+                "sources": preview_sources,
+                "cached": False,
+                "mode": "person_disambiguation",
+                "records_used": len(preview_sources),
+                "list_mode": list_mode,
+                "timings_ms": timings,
+            }
+            if cache_result:
+                _answer_cache.set(cache_key, copy.deepcopy(result))
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            logger.info("ask: person query %r matched multiple records; returning disambiguation", question)
+            return result
+        sanitizer = _StreamSanitizer(stream_sink)
+        answer = _stream_generate(question, context, sanitizer,
+                                  max_tokens=settings.LIST_MAX_TOKENS if list_mode else None,
                                   history=history, memory_context=memory_context)
+    else:
+        answer = llm_service.generate(question, context, max_tokens=settings.LIST_MAX_TOKENS if list_mode else None,
+                                      history=history, memory_context=memory_context)
     answer = _sanitize_ids(redact_sensitive_text(_strip_blank_bullet_lines(answer)))
     mark("llm")
 
@@ -1410,15 +1741,15 @@ def search(query, top_k=None, collections=None, hybrid=None, expand=False, hops=
         return result
     except AuthorizationError as exc:
         trace_status = "denied"
-        err_msg = exc.message
+        err_msg = exc.code
         raise
     except ChatbotError as exc:
         trace_status = "error"
-        err_msg = exc.message
+        err_msg = exc.code
         raise
     except Exception as exc:
         trace_status = "error"
-        err_msg = f"{type(exc).__name__}: {exc}"
+        err_msg = type(exc).__name__
         raise
     finally:
         summary = retrieval_logger.finish_trace(trace, token, status=trace_status, error_message=err_msg)
@@ -1436,7 +1767,14 @@ def _search_impl(query, top_k=None, collections=None, hybrid=None, expand=False,
         retrieval_logger.set_intent("safety_warning", f"Blocked by action_guard ({warning.get('category')})")
         return {"query": query, "results": [], "blocked": True, "warning": warning,
                 "timings_ms": {"total": 0}}
-    search_query = query_correction.expand_query(query_correction.correct_query(query))
+    _parsed_search = _nlu_understand(query)
+    if _parsed_search is not None:
+        search_query = query_correction.expand_query(_parsed_search.canonical)
+        _expansion = nlu_service.retrieval_expansion(_parsed_search.canonical)
+        if _expansion:
+            search_query = f"{search_query} {_expansion}"
+    else:
+        search_query = query_correction.expand_query(query_correction.correct_query(query))
     started = time.perf_counter()
     scope = resolved_scope or authorization_service.resolve_scope(user_id, email=email, workspace_id=workspace_id)
     if trace is not None:
@@ -1458,17 +1796,92 @@ def _search_impl(query, top_k=None, collections=None, hybrid=None, expand=False,
 def health() -> dict:
     from . import mongo_service
 
-    info = {"mongo": mongo_service.ping(), "embedding_model": settings.EMBEDDING_MODEL_ID,
-            "llm_model": settings.LLM_MODEL, "llm": llm_service.status(), "hybrid_search": settings.HYBRID_SEARCH,
-            "cache": _answer_cache.stats(), "index": {"ready": False}, "embeddings": 0}
-    if info["mongo"]:
-        try:
-            info["embeddings"] = embedding_store.count()
-            index = vector_index.get_index()
-            info["index"] = {"ready": True, "vectors": len(index.ids), "built_at": index.built_at}
-        except ChatbotError as exc:
-            info["index"] = {"ready": False, "message": exc.message}
-    info["status"] = "ok" if info["mongo"] and info["index"]["ready"] else "degraded"
+    database_started = time.perf_counter()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        database_check = {
+            "ready": True,
+            "latency_ms": round((time.perf_counter() - database_started) * 1000, 2),
+        }
+    except DatabaseError as exc:
+        latency_ms = (time.perf_counter() - database_started) * 1000
+        retrieval_logger.log_diagnostic(
+            logger, logging.ERROR, "health_check_failed", "django_database",
+            "database_unavailable", exc,
+        )
+        database_check = {"ready": False, "latency_ms": round(latency_ms, 2)}
+    retrieval_logger.log_dependency_metric(
+        "django_database", "health_check", database_check["latency_ms"],
+        "ok" if database_check["ready"] else "error",
+    )
+
+    mongo_started = time.perf_counter()
+    try:
+        mongo_ready = mongo_service.ping()
+    except Exception as exc:
+        mongo_ready = False
+        retrieval_logger.log_diagnostic(
+            logger, logging.ERROR, "health_check_failed", "mongodb",
+            "database_unavailable", exc,
+        )
+    mongo_latency = (time.perf_counter() - mongo_started) * 1000
+    retrieval_logger.log_dependency_metric(
+        "mongodb", "health_check", mongo_latency, "ok" if mongo_ready else "error",
+    )
+
+    qdrant_started = time.perf_counter()
+    embeddings = 0
+    index = {"ready": False}
+    try:
+        embeddings = embedding_store.count()
+        vector_index_status = vector_index.get_index()
+        index = {
+            "ready": True,
+            "vectors": len(vector_index_status.ids),
+            "built_at": vector_index_status.built_at,
+        }
+    except ChatbotError as exc:
+        index["code"] = exc.code
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(
+            logger, logging.ERROR, "health_check_failed", "qdrant",
+            "vector_store_unavailable", exc,
+        )
+        index["code"] = "vector_store_unavailable"
+    qdrant_latency = (time.perf_counter() - qdrant_started) * 1000
+    retrieval_logger.log_dependency_metric(
+        "qdrant", "health_check", qdrant_latency,
+        "ok" if index["ready"] else "error",
+    )
+
+    llm_check = llm_service.health_check()
+    info = {
+        "mongo": mongo_ready,
+        "django_database": database_check,
+        "qdrant": {
+            "ready": index["ready"],
+            "latency_ms": round(qdrant_latency, 2),
+            "vectors": embeddings,
+        },
+        "embedding_model": settings.EMBEDDING_MODEL_ID,
+        "llm_model": settings.LLM_MODEL,
+        "llm": llm_check,
+        "hybrid_search": settings.HYBRID_SEARCH,
+        "streaming_enabled": streaming_enabled(),
+        "cache": _answer_cache.stats(),
+        "cache_metrics": {
+            "answers": _answer_cache.stats(),
+            "embedding_queries": embedding_service.cache_stats(),
+        },
+        "index": index,
+        "embeddings": embeddings,
+    }
+    info["status"] = (
+        "ok" if mongo_ready and database_check["ready"] and index["ready"] and llm_check["ready"]
+        else "degraded"
+    )
     return info
 
 
@@ -1476,18 +1889,18 @@ def warm_up():
     try:
         embedding_store.ensure_indexes()
     except Exception as exc:
-        logger.info("Qdrant index warm-up skipped: %s", exc)
+        logger.warning("event=warmup_skipped component=qdrant_index exception_type=%s", type(exc).__name__)
     try:
         query_correction.prepare_vocabulary()
     except Exception as exc:
-        logger.info("Query spelling warm-up skipped: %s", exc)
+        logger.warning("event=warmup_skipped component=query_correction exception_type=%s", type(exc).__name__)
     try:
         structured_query.build_catalog()      # first list question is then fast
     except Exception as exc:
-        logger.info("Catalog warm-up skipped: %s", exc)
+        logger.warning("event=warmup_skipped component=structured_catalog exception_type=%s", type(exc).__name__)
     try:
         vector_index.get_index()          # preloads the index; never builds one
     except ChatbotError as exc:
-        logger.info("Vector index warm-up skipped: %s", exc.message)
+        logger.warning("event=warmup_skipped component=vector_index error_code=%s", exc.code)
     if settings.EMBEDDING_PROVIDER == "local":
         embedding_service.get_model()

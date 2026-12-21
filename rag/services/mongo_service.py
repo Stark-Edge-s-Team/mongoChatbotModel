@@ -9,6 +9,7 @@ from bson import ObjectId
 from django.conf import settings
 from pymongo import MongoClient
 from pymongo.errors import PyMongoError
+from pymongo.monitoring import CommandListener
 
 from . import retrieval_logger
 from .exceptions import ConfigError, MongoServiceError
@@ -16,11 +17,49 @@ from .exceptions import ConfigError, MongoServiceError
 logger = logging.getLogger(__name__)
 _client = None
 _lock = threading.Lock()
+_read_only_client = None
+_read_only_lock = threading.Lock()
 
-# Raw audit/activity event streams are never exposed to the RAG pipeline, even when they exist
-# in MongoDB and were indexed by an older version. This is enforced in code so a missing or
-# misconfigured EXCLUDE_COLLECTIONS/BLOCKED_COLLECTIONS setting can never re-enable them.
-ALWAYS_BLOCKED_COLLECTIONS = frozenset({"activities"})
+
+class _MongoMetricsListener(CommandListener):
+    """Record server-command duration and result without logging command contents."""
+
+    def started(self, event):
+        pass
+
+    def succeeded(self, event):
+        retrieval_logger.log_dependency_metric(
+            "mongodb", event.command_name, event.duration_micros / 1000, "ok",
+        )
+
+    def failed(self, event):
+        retrieval_logger.log_dependency_metric(
+            "mongodb", event.command_name, event.duration_micros / 1000, "error",
+        )
+
+
+_mongo_metrics_listener = _MongoMetricsListener()
+
+
+# Server-controlled denylist: these collections must NEVER be indexed or exposed
+# through chatbot retrieval, even when they exist in MongoDB or were indexed by an
+# older version. Enforced in code (unioned with settings) so no environment
+# configuration can re-enable them. Keep this list central — every enforcement
+# point (ingestion, planner/catalog, vector + keyword retrieval, expansion)
+# consults is_blocked_collection()/blocked_collections() from here.
+ALWAYS_BLOCKED_COLLECTIONS = frozenset({
+    "activities",
+    "rag_chat_sessions",
+    "chatservicenonces",
+    "_migrations",
+    "superadminauditlogs",
+    "trackingdevices",
+    "slackworkspaces",
+    "workspaceintegrationmappings",
+    "permissionoverrides",
+    "accessoverrides",
+    "salesuserpreferences",
+})
 
 
 def blocked_collections() -> set:
@@ -51,10 +90,16 @@ def _get_client() -> MongoClient:
     with _lock:
         if _client is None:
             try:
-                client = MongoClient(uri, serverSelectionTimeoutMS=5000, appname="mongo-rag-pro")
+                client = MongoClient(
+                    uri,
+                    serverSelectionTimeoutMS=5000,
+                    appname="mongo-rag-pro",
+                    event_listeners=[_mongo_metrics_listener],
+                )
                 client.admin.command("ping")
             except PyMongoError as exc:
-                logger.error("MongoDB connection failed: %s", type(exc).__name__)
+                retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "mongodb",
+                                                "database_unavailable", exc)
                 raise MongoServiceError() from exc
             _client = client
     return _client
@@ -63,6 +108,33 @@ def _get_client() -> MongoClient:
 def get_db():
     """The source database holding your data."""
     return retrieval_logger.wrap_db(_get_client()[_require("MONGO_DATABASE")])
+
+
+def get_read_only_db():
+    """Return the optional LLM query database using its dedicated read-only credential."""
+    global _read_only_client
+    if not getattr(settings, "LLM_MONGO_QUERY_ENABLED", False):
+        raise ConfigError("The LLM Mongo query path is disabled.")
+    uri = _require("MONGO_READ_ONLY_URI")
+    if uri == (getattr(settings, "MONGO_URI", "") or "").strip():
+        raise ConfigError("MONGO_READ_ONLY_URI must use a separate read-only MongoDB credential.")
+    if _read_only_client is None:
+        with _read_only_lock:
+            if _read_only_client is None:
+                try:
+                    client = MongoClient(
+                        uri,
+                        serverSelectionTimeoutMS=5000,
+                        appname="mongo-rag-read-only",
+                        event_listeners=[_mongo_metrics_listener],
+                    )
+                    client.admin.command("ping")
+                except PyMongoError as exc:
+                    retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "mongodb",
+                                                    "database_unavailable", exc)
+                    raise MongoServiceError("Could not connect with the read-only MongoDB credential.") from exc
+                _read_only_client = client
+    return retrieval_logger.wrap_db(_read_only_client[_require("MONGO_DATABASE")])
 
 
 def traced_db():

@@ -6,11 +6,18 @@ import re
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from pymongo.errors import PyMongoError
+from pymongo.errors import ConnectionFailure, PyMongoError
 
-from . import embedding_store, mongo_service
+from . import embedding_store, mongo_service, retrieval_logger
 from .document_converter import pick_display_name
-from .exceptions import AuthorizationError, ConfigError, InvalidRequestError, MongoServiceError, VectorStoreError
+from .exceptions import (
+    AuthorizationError,
+    ConfigError,
+    InvalidRequestError,
+    MongoServiceError,
+    NetworkConnectionError,
+    VectorStoreError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,23 +112,46 @@ def _validate_workspace(db, workspace_id: str) -> str:
     return str(workspace["_id"])
 
 
-def _verify_workspace_membership(db, user, workspace_id: str) -> None:
-    """Non-admins must be a member of the requested workspace (fail closed)."""
-    if str(user.get("lastActiveWorkspace") or "") == workspace_id:
-        return
+def _workspace_membership(db, user, workspace_id: str):
+    """Return the active workspace membership, or allow a membership-free legacy account."""
     user_variants = _id_values(str(user["_id"]))
     ws_variants = _id_values(workspace_id)
+    user_query = {"$or": [
+        {field: {"$in": user_variants}} for field in ("user", "userId", "memberId")
+    ]}
+    ws_ids = {str(value) for value in ws_variants}
     try:
         for collection_name in ("workspacememberships", "memberships"):
-            for user_field in ("user", "userId", "memberId"):
-                for ws_field in ("workspace", "workspaceId"):
-                    doc = db[collection_name].find_one(
-                        {user_field: {"$in": user_variants}, ws_field: {"$in": ws_variants}},
-                        {"_id": 1})
-                    if doc:
-                        return
+            collection = db[collection_name]
+            if not collection.find_one(user_query, {"_id": 1}):
+                continue
+            workspace_query = {"$or": [
+                {field: {"$in": ws_variants}} for field in ("workspace", "workspaceId")
+            ]}
+            memberships = list(collection.find(
+                {"$and": [user_query, workspace_query]},
+                {"_id": 1, "user": 1, "userId": 1, "memberId": 1, "workspace": 1,
+                 "workspaceId": 1, "role": 1, "roleId": 1, "status": 1},
+            ))
+            matching = [
+                membership for membership in memberships
+                if any(str(membership.get(field)) in ws_ids for field in ("workspace", "workspaceId"))
+            ]
+            if not matching or any(
+                membership.get("status") is not None
+                and str(membership["status"]).strip().casefold() != "active"
+                for membership in matching
+            ):
+                raise AuthorizationError("You are not an active member of this workspace.")
+            return matching[0]
+    except ConnectionFailure as exc:
+        raise NetworkConnectionError(
+            "No internet connection. Please check your network connection and try again."
+        ) from exc
     except (PyMongoError, ConfigError, MongoServiceError) as exc:
         raise MongoServiceError("Could not verify workspace membership.") from exc
+    if str(user.get("lastActiveWorkspace") or "") == workspace_id:
+        return None
     raise AuthorizationError("You are not a member of this workspace.")
 
 
@@ -130,7 +160,8 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     """Return a no-data anonymous scope or a database-verified account scope.
 
     `workspace_id` (optional) restricts retrieval to one workspace. It must be a real
-    workspace, and non-admins must be a member of it.
+    workspace. Non-admin accounts must have an active membership in it; account admins
+    may select any valid workspace, with their data reads still scoped to that workspace.
     """
     if isinstance(user_id, str) and user_id.startswith("guest:"):
         owner_id = user_id
@@ -148,6 +179,10 @@ def resolve_scope(user_id: str | None, email: str | None = None,
              "displayName": 1, "display_name": 1, "firstName": 1, "first_name": 1,
              "lastName": 1, "last_name": 1, "username": 1, "lastActiveWorkspace": 1},
         )
+    except ConnectionFailure as exc:
+        raise NetworkConnectionError(
+            "No internet connection. Please check your network connection and try again."
+        ) from exc
     except (PyMongoError, ConfigError, MongoServiceError) as exc:
         raise MongoServiceError("Could not verify account permissions.") from exc
     if not user:
@@ -155,7 +190,8 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     if email and str(user.get("email", "")).strip().casefold() != email.strip().casefold():
         raise AuthorizationError("The account email does not match the supplied user ID.")
 
-    is_admin = str(user.get("role", "")).strip().casefold() == "admin"
+    account_role = str(user.get("role", "")).strip() or None
+    is_admin = str(account_role or "").casefold() == "admin"
     user_name = pick_display_name(user)
     if not user_name:
         first = user.get("firstName") or user.get("first_name")
@@ -167,7 +203,7 @@ def resolve_scope(user_id: str | None, email: str | None = None,
         elif user.get("email"):
             user_name = user["email"]
     user_email = str(user.get("email", "")).strip() or None
-    user_role = str(user.get("role", "")).strip() or None
+    user_role = account_role
 
     # Resolve the user's company from lastActiveWorkspace reference.
     user_company = None
@@ -189,10 +225,18 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     workspace_id = workspace_id or last_workspace
     if not workspace_id:
         raise AuthorizationError("Select a workspace before accessing company data.")
-    if workspace_id is not None:
-        workspace_id = _validate_workspace(mongo_service.traced_db(), workspace_id)
+    try:
+        db = mongo_service.traced_db()
+        workspace_id = _validate_workspace(db, workspace_id)
         if not is_admin:
-            _verify_workspace_membership(mongo_service.traced_db(), user, workspace_id)
+            _workspace_membership(db, user, workspace_id)
+    except ConnectionFailure as exc:
+        raise NetworkConnectionError(
+            "No internet connection. Please check your network connection and try again."
+        ) from exc
+    except (PyMongoError, ConfigError, MongoServiceError) as exc:
+        raise MongoServiceError("Could not verify workspace membership.") from exc
+    user_role = account_role
 
     if is_admin:
         ids = _workspace_scoped_ids(workspace_id)
@@ -206,7 +250,8 @@ def resolve_scope(user_id: str | None, email: str | None = None,
     try:
         ids = embedding_store.find_ids_for_user(str(user["_id"]), workspace_id)
     except VectorStoreError as exc:
-        logger.exception("Qdrant access-scope lookup failed")
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "access_scope_failed", "qdrant",
+                                        "vector_store_unavailable", exc)
         raise MongoServiceError("Could not load account data permissions.") from exc
     except (PyMongoError, ConfigError, MongoServiceError) as exc:
         raise MongoServiceError("Could not load account data permissions.") from exc

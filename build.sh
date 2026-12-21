@@ -2,8 +2,8 @@
 # Exit immediately if a command exits with a non-zero status
 set -o errexit
 
-# Install dependencies
-pip install -r requirements.txt
+# Install the pinned, hash-verified production dependencies.
+pip install --require-hashes -r requirements-lock.txt
 
 # Run database migrations (creates django_session and app tables)
 python manage.py migrate

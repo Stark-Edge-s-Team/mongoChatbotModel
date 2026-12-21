@@ -220,7 +220,9 @@ erDiagram
 
 ### 2. Structured Query Engine (`rag/services/structured_query.py`)
 - **Deterministic Accuracy**: Direct MongoDB queries bypass LLMs for mathematical, count, status, or date-sensitive operations.
+- **Optional LLM Read Planner** (`rag/services/mongo_read_planner.py`): Admin-only, disabled by default, and uses a separate read-only MongoDB credential. It validates schema fields and operators, enforces the active workspace on base and joined collections, and applies row, stage, and execution-time limits before reads.
 - **Canonical Leave Engine**: Resolves employee leave requests against `leaverequests` and `leavetypes` with precise calendar filtering.
+- **Attendance Rate Rankings**: Admin-only lowest/highest attendance queries compare each workspace member's distinct attended weekdays with weekdays elapsed in the requested period. Weekends are excluded; company holidays are not excluded because no workspace holiday calendar is configured. Missing attendance records count as not attended and can lower the rate.
 - **Team & Department Linkage**: Resolves full project hierarchies: `board -> department -> user roster`, active contributors, and task assignees.
 - **Employee Task Resolver**: Extracts employee names and status modifiers (`uncompleted`, `pending`, `done`) and retrieves assigned cards.
 

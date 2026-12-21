@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import threading
+from datetime import datetime, timezone as datetime_timezone
 
 from django.apps import AppConfig
 from django.conf import settings
@@ -16,8 +17,13 @@ def _warm_up():
     try:
         rag_service.warm_up()
         logger.info("Warm-up finished.")
-    except Exception as exc:                                           
-        logger.info("Warm-up skipped: %s", exc)
+    except Exception as exc:
+        logger.warning(
+            "event=warmup_skipped component=startup timestamp=%s request_id=unknown "
+            "error_code=warmup_failed exception_type=%s",
+            datetime.now(datetime_timezone.utc).isoformat(),
+            type(exc).__name__,
+        )
 
 
 class RagConfig(AppConfig):

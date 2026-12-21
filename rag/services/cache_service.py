@@ -37,4 +37,5 @@ class TTLCache:
             self._data.clear()
 
     def stats(self) -> dict:
-        return {"entries": len(self._data), "hits": self.hits, "misses": self.misses}
+        with self._lock:
+            return {"entries": len(self._data), "hits": self.hits, "misses": self.misses}

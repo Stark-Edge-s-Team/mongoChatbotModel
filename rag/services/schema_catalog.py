@@ -18,9 +18,11 @@ from decimal import Decimal
 from bson import ObjectId
 from bson.decimal128 import Decimal128
 from django.conf import settings
+from pymongo.errors import PyMongoError
 
 from . import mongo_service
 from .document_converter import HEX24, is_sensitive
+from .exceptions import MongoServiceError
 from .relationships import RelationshipResolver
 
 logger = logging.getLogger(__name__)
@@ -134,8 +136,11 @@ def _profile(db, name, resolver) -> CollectionProfile:
     docs = _sample(db, name)
     try:
         count = db[name].estimated_document_count()
-    except Exception:
-        count = len(docs)
+    except PyMongoError:
+        try:
+            count = db[name].count_documents({}, maxTimeMS=settings.QUERY_TIMEOUT_MS)
+        except PyMongoError as exc:
+            raise MongoServiceError("Could not count records while preparing the data catalog.") from exc
     acc = OrderedDict()
     for doc in docs:
         _collect(doc, "", 0, acc)
@@ -197,10 +202,7 @@ def get_catalog(db=None) -> Catalog:
         resolver = RelationshipResolver(db, names)
         profiles = {}
         for name in names[:MAX_COLLECTIONS]:
-            try:
-                profiles[name] = _profile(db, name, resolver)
-            except Exception as exc:
-                logger.warning("Could not profile %s: %s", name, type(exc).__name__)
+            profiles[name] = _profile(db, name, resolver)
         _catalog = Catalog(profiles=profiles, resolver=resolver, built_at=time.monotonic())
         logger.info("Schema catalog built: %d collections in %.1fs", len(profiles), time.perf_counter() - started)
         return _catalog

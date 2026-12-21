@@ -6,12 +6,14 @@ Vectors are L2-normalised, so inner product == cosine similarity.
 """
 import logging
 import threading
+import time
 
 import numpy as np
 from django.conf import settings
 
 from .cache_service import TTLCache
 from .exceptions import ConfigError, EmbeddingError
+from . import retrieval_logger
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +68,8 @@ def embed_texts(texts, batch_size: int = 64) -> np.ndarray:
     except (EmbeddingError, ConfigError):
         raise
     except Exception as exc:
-        logger.exception("Embedding failed")
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "embedding",
+                                        "embedding_unavailable", exc)
         raise EmbeddingError() from exc
     return np.ascontiguousarray(vectors, dtype="float32")
 
@@ -74,12 +77,22 @@ def embed_texts(texts, batch_size: int = 64) -> np.ndarray:
 def embed_query(text: str) -> np.ndarray:
     """Embed one question (cached: repeated questions cost nothing)."""
     key = (settings.EMBEDDING_MODEL_ID, text)
+    started = time.perf_counter()
     cached = _query_cache.get(key)
+    retrieval_logger.log_dependency_metric(
+        "cache", "lookup", (time.perf_counter() - started) * 1000,
+        "hit" if cached is not None else "miss",
+        cache_name="embedding_query", hit=cached is not None,
+    )
     if cached is not None:
         return cached
     vector = embed_texts([text])[0]
     _query_cache.set(key, vector)
     return vector
+
+
+def cache_stats() -> dict:
+    return _query_cache.stats()
 
 
 def clear_query_cache():

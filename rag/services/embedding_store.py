@@ -9,11 +9,38 @@ import numpy as np
 from django.conf import settings
 
 from .exceptions import ConfigError, VectorStoreError
+from . import mongo_service, retrieval_logger
 
 logger = logging.getLogger(__name__)
 _client = None
 _lock = threading.RLock()
 _COLLECTION = None
+
+
+class _TimedQdrantClient:
+    def __init__(self, client):
+        self._client = client
+
+    def __getattr__(self, name):
+        attribute = getattr(self._client, name)
+        if not callable(attribute):
+            return attribute
+
+        def timed_call(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                result = attribute(*args, **kwargs)
+            except Exception:
+                retrieval_logger.log_dependency_metric(
+                    "qdrant", name, (time.perf_counter() - started) * 1000, "error",
+                )
+                raise
+            retrieval_logger.log_dependency_metric(
+                "qdrant", name, (time.perf_counter() - started) * 1000, "ok",
+            )
+            return result
+
+        return timed_call
 
 
 def _qdrant():
@@ -26,18 +53,23 @@ def _qdrant():
                     url = (getattr(settings, "QDRANT_URL", "") or "").strip()
                     path = (getattr(settings, "QDRANT_PATH", "") or "").strip()
                     if path:
-                        _client = QdrantClient(path=path)
+                        client = QdrantClient(path=path)
                     elif url:
-                        _client = QdrantClient(url=url, api_key=getattr(settings, "QDRANT_API_KEY", "") or None,
-                                               timeout=getattr(settings, "QDRANT_TIMEOUT", 10))
+                        client = QdrantClient(
+                            url=url,
+                            api_key=getattr(settings, "QDRANT_API_KEY", "") or None,
+                            timeout=getattr(settings, "QDRANT_TIMEOUT", 10),
+                        )
                     else:
                         raise ConfigError("Set QDRANT_URL (or QDRANT_PATH for local development).")
+                    _client = _TimedQdrantClient(client)
                 except ImportError as exc:
                     raise VectorStoreError("Qdrant client is missing. Install requirements.txt.") from exc
                 except ConfigError:
                     raise
                 except Exception as exc:
-                    logger.exception("Could not connect to Qdrant")
+                    retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "qdrant",
+                                                    "vector_store_unavailable", exc)
                     raise VectorStoreError("Could not connect to Qdrant. Check QDRANT_URL and credentials.") from exc
     return _client
 
@@ -102,7 +134,8 @@ def ensure_collection(dimension=None):
     except VectorStoreError:
         raise
     except Exception as exc:
-        logger.exception("Could not prepare Qdrant collection")
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "qdrant",
+                                        "vector_store_unavailable", exc)
         raise VectorStoreError("Could not prepare the Qdrant collection.") from exc
 
 
@@ -132,7 +165,8 @@ def ensure_indexes(force: bool = False):
             info = client.get_collection(name)
             existing_schemas = info.payload_schema or {}
         except Exception as exc:
-            logger.warning("Could not inspect Qdrant payload schema for %s: %s", name, exc)
+            retrieval_logger.log_diagnostic(logger, logging.WARNING, "index_inspection_degraded", "qdrant",
+                                            "vector_index_metadata_unavailable", exc)
             existing_schemas = {}
 
         required_keywords = (
@@ -171,7 +205,8 @@ def ensure_indexes(force: bool = False):
                                                 min_token_len=2, max_token_len=30, lowercase=True),
                                             wait=True)
             except Exception as exc:
-                logger.warning("Could not ensure Qdrant text payload index: %s", exc)
+                retrieval_logger.log_diagnostic(logger, logging.WARNING, "index_creation_failed", "qdrant",
+                                                "vector_index_creation_failed", exc)
 
         _indexes_checked = True
 
@@ -229,8 +264,42 @@ def upsert_many(records: list, vectors: np.ndarray):
                     time.sleep(delay)
         bump_revision()
     except Exception as exc:
-        logger.exception("Saving embeddings to Qdrant failed")
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "qdrant",
+                                        "vector_store_unavailable", exc)
         raise VectorStoreError("Could not save embeddings to Qdrant.") from exc
+
+
+def _blocked_must_not():
+    """Qdrant must_not conditions excluding every denylisted collection.
+
+    Defence in depth at the store layer: even points indexed before a
+    collection was denylisted (or by an older version) stay unretrievable.
+    Returns [] when nothing is blocked.
+    """
+    from qdrant_client import models
+    names = sorted(mongo_service.blocked_collections())
+    if not names:
+        return []
+    return [models.FieldCondition(key="metadata.collection", match=models.MatchAny(any=names))]
+
+
+def _allowed_collections(collections):
+    """Strip denylisted names (case-insensitive) from a caller-supplied list.
+
+    Returns None when `collections` is None (meaning "all"), else the cleaned
+    list (possibly empty, meaning "nothing may be read").
+    """
+    if collections is None:
+        return None
+    return [name for name in collections if not mongo_service.is_blocked_collection(name)]
+
+
+def collection_counts() -> dict:
+    """Indexed chunk counts keyed by payload collection (for purge reporting)."""
+    from collections import Counter
+    return dict(Counter(
+        str(doc.get("metadata", {}).get("collection") or "")
+        for doc in _scroll()))
 
 
 def _scroll(filter_obj=None, with_vectors=False, batch_size=1000):
@@ -250,7 +319,8 @@ def _scroll(filter_obj=None, with_vectors=False, batch_size=1000):
                                                limit=batch_size, offset=offset,
                                                with_payload=True, with_vectors=with_vectors)
         except Exception as exc:
-            logger.exception("Qdrant scroll failed while reading collection '%s'", _name())
+            retrieval_logger.log_diagnostic(logger, logging.ERROR, "service_failure", "qdrant",
+                                            "vector_store_unavailable", exc)
             raise VectorStoreError("Could not read points from Qdrant.") from exc
         for point in points:
             payload = dict(point.payload or {})
@@ -306,9 +376,15 @@ def delete_ids(ids: list):
 
 def delete_collections(names) -> int:
     from qdrant_client import models
-    names = [str(name) for name in names or [] if str(name).strip()]
-    if not names or not ensure_collection():
-        return 0        
+    wanted = {str(name).strip().lower() for name in names or [] if str(name).strip()}
+    if not wanted or not ensure_collection():
+        return 0
+    # Resolve to the exact payload values actually indexed (case-insensitive
+    # match against the denylist, exact-case delete in Qdrant).
+    present = {str(doc.get("metadata", {}).get("collection") or "") for doc in _scroll()}
+    names = sorted(c for c in present if c and c.lower() in wanted)
+    if not names:
+        return 0
     before = count()
     flt = models.Filter(must=[models.FieldCondition(key="metadata.collection", match=models.MatchAny(any=names))])
     try:
@@ -341,7 +417,9 @@ def get_many(ids: list) -> dict:
 
 def find_ids_by_workspace(workspace_id: str) -> frozenset:
     from qdrant_client import models
-    flt = models.Filter(must=[models.FieldCondition(key="metadata.workspace_ids", match=models.MatchValue(value=workspace_id))])
+    flt = models.Filter(
+        must=[models.FieldCondition(key="metadata.workspace_ids", match=models.MatchValue(value=workspace_id))],
+        must_not=_blocked_must_not())
     return frozenset(d["_id"] for d in _scroll(flt))
 
 
@@ -359,7 +437,7 @@ def find_referencing_batch(primary_ids: list, limit_per_id: int = 3, allowed_ids
             if not allowed_ids:
                 continue
             must.append(models.FieldCondition(key="embedding_id", match=models.MatchAny(any=list(allowed_ids))))
-        for doc in _scroll(models.Filter(must=must)):
+        for doc in _scroll(models.Filter(must=must, must_not=_blocked_must_not())):
             grouped[str(primary_id)].append(doc)
             if len(grouped[str(primary_id)]) >= limit_per_id:
                 break
@@ -385,7 +463,7 @@ def find_ids_for_user(user_id: str, workspace_id=None) -> frozenset:
         profile_filter = models.Filter(must=[*common,
             models.FieldCondition(key="metadata.collection", match=models.MatchValue(value="users")),
             models.FieldCondition(key="metadata.primary_id", match=models.MatchValue(value=user_id)),
-        ])
+        ], must_not=_blocked_must_not())
         result = {doc["_id"] for doc in _scroll(profile_filter)}
 
         # Let Qdrant narrow candidates by array fields, then verify both values occur
@@ -393,20 +471,23 @@ def find_ids_for_user(user_id: str, workspace_id=None) -> frozenset:
         relationship_filter = models.Filter(must=[*common,
             models.FieldCondition(key="relationships[].ref_collection", match=models.MatchValue(value="users")),
             models.FieldCondition(key="relationships[].ref_id", match=models.MatchValue(value=user_id)),
-        ])
+        ], must_not=_blocked_must_not())
         for doc in _scroll(relationship_filter):
             if any(rel.get("ref_collection") == "users" and str(rel.get("ref_id")) == user_id
                    for rel in doc.get("relationships", [])):
                 result.add(doc["_id"])
         return frozenset(result)
     except Exception:
-        logger.exception("Filtered Qdrant access lookup failed; falling back to payload scan")
+        retrieval_logger.log_diagnostic(logger, logging.WARNING, "access_lookup_degraded", "qdrant",
+                                        "vector_access_filter_unavailable")
 
     # Compatibility fallback for Qdrant server versions that do not support the
     # optimized array-field filter. Keep the same authorization check in Python.
     result = set()
     for doc in _scroll():
         metadata = doc.get("metadata", {})
+        if mongo_service.is_blocked_collection(metadata.get("collection")):
+            continue
         if workspace_id is not None and workspace_id not in (metadata.get("workspace_ids") or []):
             continue
         is_profile = metadata.get("collection") == "users" and metadata.get("primary_id") == user_id
@@ -424,11 +505,15 @@ def distinct_field_names(source_collection: str) -> set:
 
 
 def all_texts():
-    return (d.get("text", "") for d in _scroll())
+    from qdrant_client import models
+    return (d.get("text", "") for d in _scroll(models.Filter(must_not=_blocked_must_not())))
 
 
 def search_text(query: str, vector, limit: int, collections=None, allowed_ids=None) -> list:
     from qdrant_client import models
+    collections = _allowed_collections(collections)
+    if collections is not None and not collections:
+        return []
     must = [models.FieldCondition(key="kind", match=models.MatchValue(value="chunk")),
             models.FieldCondition(key="text", match=models.MatchText(text=query))]
     if collections:
@@ -438,7 +523,7 @@ def search_text(query: str, vector, limit: int, collections=None, allowed_ids=No
         if not allowed_ids:
             return []
         must.append(models.FieldCondition(key="embedding_id", match=models.MatchAny(any=list(allowed_ids))))
-    filt = models.Filter(must=must)
+    filt = models.Filter(must=must, must_not=_blocked_must_not())
     try:
         result = _qdrant().query_points(collection_name=_name(), query=np.asarray(vector, dtype="float32").tolist(),
                                         query_filter=filt, limit=limit, with_payload=True).points
@@ -452,6 +537,9 @@ def vector_search(vector, limit: int, collections=None, allowed_ids=None) -> lis
     from qdrant_client import models
     if not ensure_collection():
         return []
+    collections = _allowed_collections(collections)
+    if collections is not None and not collections:
+        return []
     must = [models.FieldCondition(key="kind", match=models.MatchValue(value="chunk"))]
     if collections:
         must.append(models.FieldCondition(key="metadata.collection", match=models.MatchAny(any=collections)))
@@ -459,9 +547,7 @@ def vector_search(vector, limit: int, collections=None, allowed_ids=None) -> lis
         if not allowed_ids:
             return []
         must.append(models.FieldCondition(key="embedding_id", match=models.MatchAny(any=list(allowed_ids))))
-        filt = models.Filter(must=must)
-    else:
-        filt = models.Filter(must=must) if must else None
+    filt = models.Filter(must=must, must_not=_blocked_must_not())
     try:
         points = _qdrant().query_points(collection_name=_name(), query=np.asarray(vector, dtype="float32").tolist(),
                                         query_filter=filt, limit=limit, with_payload=True).points

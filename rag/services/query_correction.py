@@ -4,7 +4,7 @@ import re
 import threading
 from collections import Counter, defaultdict
 
-from . import embedding_store, mongo_service
+from . import embedding_store, mongo_service, retrieval_logger
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,9 @@ def _load_vocabulary():
                 for text in embedding_store.all_texts():
                     counts.update(token.lower() for token in _TOKEN.findall(text)
                                   if len(token) >= 3)
-            except Exception:
-                logger.exception("Could not build the query spelling vocabulary")
+            except Exception as exc:
+                retrieval_logger.log_diagnostic(logger, logging.WARNING, "vocabulary_degraded", "qdrant",
+                                                "vector_store_unavailable", exc)
 
             # Dynamically index and protect domain entity names (users, boards, departments)
             try:
@@ -112,8 +113,9 @@ def _load_vocabulary():
                             for tok in re.findall(r"[A-Za-z0-9]+", val):
                                 if len(tok) >= 3 and not tok.isdigit():
                                     counts[tok.lower()] = max(counts[tok.lower()], 100)
-            except Exception:
-                logger.debug("Could not index dynamic entity names for spelling vocabulary", exc_info=True)
+            except Exception as exc:
+                retrieval_logger.log_diagnostic(logger, logging.WARNING, "entity_vocabulary_degraded",
+                                                "mongodb", "database_unavailable", exc)
             by_length = defaultdict(list)
             by_prefix = defaultdict(list)
             for word in counts:

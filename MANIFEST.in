@@ -1,0 +1,15 @@
+# Exclusions for source distributions / release archives.
+# Git-based deploys (Render) rely on .gitignore; manual archives must
+# honour these same exclusions so secrets and runtime data never ship.
+include README.md
+exclude .env
+exclude .env.*
+exclude db.sqlite3*
+exclude *.sqlite3*
+exclude *.log
+exclude *.zip
+exclude *.tar
+exclude *.tar.gz
+global-exclude *.py[cod]
+global-exclude __pycache__
+prune staticfiles

@@ -2,7 +2,6 @@
 Retrieval: hybrid search (vector + keyword, fused with Reciprocal Rank Fusion)
 and multi-hop expansion (follow relationships forward and backward).
 """
-import logging
 import time
 from dataclasses import dataclass, field
 
@@ -11,9 +10,6 @@ from django.conf import settings
 from . import embedding_service, embedding_store, keyword_search, mongo_service, retrieval_logger, vector_index
 from . import document_converter
 from .exceptions import VectorStoreError
-
-logger = logging.getLogger(__name__)
-
 
 @dataclass
 class Hit:
@@ -79,8 +75,20 @@ def search(query: str, top_k: int = None, collections=None, hybrid: bool = None,
     query_vector = embedding_service.embed_query(query)
     wide = top_k * 3
     vec_started = time.perf_counter()
-    vector_hits = [(i, s) for i, s in index.search(query_vector, wide, collections, allowed_ids, filter_key)
-                   if s >= settings.MIN_SCORE]
+    try:
+        vector_hits = [
+            (i, s) for i, s in index.search(query_vector, wide, collections, allowed_ids, filter_key)
+            if s >= settings.MIN_SCORE
+        ]
+    except Exception:
+        retrieval_logger.record_event(
+            collection=",".join(collections) if collections else "qdrant_all",
+            method="qdrant.vector_search",
+            duration_ms=(time.perf_counter() - vec_started) * 1000,
+            why="Dense vector similarity search in Qdrant",
+            status="error",
+        )
+        raise
     retrieval_logger.record_event(
         collection=",".join(collections) if collections else "qdrant_all",
         method="qdrant.vector_search",
@@ -108,7 +116,17 @@ def search(query: str, top_k: int = None, collections=None, hybrid: bool = None,
     vector_scores, keyword_scores = dict(vector_hits), dict(keyword_hits)
     fused = rrf_fuse(vector_hits, keyword_hits, top_k, settings.KEYWORD_WEIGHT, settings.RRF_K)
     fetch_started = time.perf_counter()
-    docs = embedding_store.get_many([doc_id for doc_id, _ in fused])
+    try:
+        docs = embedding_store.get_many([doc_id for doc_id, _ in fused])
+    except Exception:
+        retrieval_logger.record_event(
+            collection="qdrant_payloads",
+            method="qdrant.payload_fetch",
+            duration_ms=(time.perf_counter() - fetch_started) * 1000,
+            why="Fetch matching chunk payloads from Qdrant",
+            status="error",
+        )
+        raise
     fetch_ms = (time.perf_counter() - fetch_started) * 1000
     q_lower = query.lower()
     wants_noise = any(w in q_lower for w in ("notification", "activity", "activities", "log", "audit", "slack", "history", "version"))
@@ -130,7 +148,7 @@ def search(query: str, top_k: int = None, collections=None, hybrid: bool = None,
     hit_collections = sorted({h.collection for h in hits if h.collection})
     retrieval_logger.record_event(
         collection=",".join(hit_collections) if hit_collections else "none",
-        method="rrf.fuse_and_fetch",
+        method="qdrant.payload_fetch",
         query={"query": query, "top_k": top_k, "fused_candidates": len(fused)},
         documents_retrieved=len(hits),
         duration_ms=fetch_ms,
@@ -181,13 +199,9 @@ def expand(hits: list, hops: int = None, max_related: int = None, allowed_ids=No
 
         if level == 0 and settings.INCLUDE_REVERSE:
             hit_ids = [h.primary_id for h in hits if h.primary_id]
-            try:
-                batch_ref = embedding_store.find_referencing_batch(
-                    hit_ids, limit_per_id=settings.REVERSE_PER_RECORD, allowed_ids=allowed_ids
-                )
-            except Exception as exc:
-                logger.warning("Reverse relationship lookup failed non-fatally; continuing with primary hits: %s", exc)
-                batch_ref = {}
+            batch_ref = embedding_store.find_referencing_batch(
+                hit_ids, limit_per_id=settings.REVERSE_PER_RECORD, allowed_ids=allowed_ids
+            )
             for hit in hits:
                 if len(related) >= max_related:
                     break

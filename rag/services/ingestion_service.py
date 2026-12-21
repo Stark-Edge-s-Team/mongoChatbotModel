@@ -22,7 +22,7 @@ from datetime import timedelta
 from django.conf import settings
 
 from . import (document_converter, embedding_service, embedding_store, mongo_service,
-               relationships, structured_query, vector_index, query_correction)
+               relationships, structured_query, vector_index, query_correction, retrieval_logger)
 from .exceptions import (ChatbotError, EmptyDatabaseError, IngestionBusyError, IngestionError)
 
 logger = logging.getLogger(__name__)
@@ -206,7 +206,8 @@ def run_ingestion(collections=None, full=False, max_docs=0, batch_size=None, log
         log("Saving the query catalog ...")
         structured_query.build_catalog(force=True, resolver=resolver)
     except Exception as exc:       # list/count questions rebuild it on demand
-        logger.warning("Could not save the catalog: %s", exc)
+        retrieval_logger.log_diagnostic(logger, logging.WARNING, "catalog_save_degraded",
+                                        "structured_catalog", "catalog_unavailable", exc)
     summary["seconds"] = round(time.perf_counter() - started, 1)
     return summary
 
@@ -278,8 +279,9 @@ def _run_job(job_id):
         IngestionJob.objects.filter(pk=job_id, state="running").update(
             state="failed", active=False, error=exc.message, finished_at=django_timezone.now(),
             updated_at=django_timezone.now())
-    except Exception:
-        logger.exception("Ingestion job %s crashed", job_id[:8])
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "job_failed", "ingestion",
+                                        "unexpected_error", exc)
         IngestionJob.objects.filter(pk=job_id, state="running").update(
             state="failed", active=False, error="Unexpected error. See the server log.",
             finished_at=django_timezone.now(), updated_at=django_timezone.now())

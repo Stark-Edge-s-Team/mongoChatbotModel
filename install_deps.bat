@@ -1,2 +1,2 @@
 @echo off
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements-lock.txt

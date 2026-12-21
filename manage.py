@@ -2,6 +2,7 @@
 """Django's command-line utility (runserver, build_index, test, ...)."""
 import os
 import sys
+from datetime import datetime, timezone
 
 
 def main():
@@ -22,7 +23,13 @@ def main():
                 django.setup()
                 call_command("migrate", interactive=False)
             except Exception as exc:
-                print(f"[Startup] Auto-migration note: {exc}", file=sys.stderr)
+                print(
+                    "[Startup] event=auto_migration_failed component=django timestamp={} "
+                    "request_id=unknown error_code=migration_failed exception_type={}".format(
+                        datetime.now(timezone.utc).isoformat(), type(exc).__name__,
+                    ),
+                    file=sys.stderr,
+                )
     try:
         from django.core.management import execute_from_command_line
     except ImportError as exc:

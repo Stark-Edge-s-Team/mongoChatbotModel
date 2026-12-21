@@ -18,7 +18,8 @@ from pathlib import Path
 
 from django.conf import settings
 
-from . import embedding_service, embedding_store
+from . import embedding_service, embedding_store, retrieval_logger
+from .exceptions import ConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ _TITLE = re.compile(r"^#\s+(.*\S)\s*$")
 
 _LEAVE_TOPIC = re.compile(
     r"\b(?:leave|leaves|holiday|holidays|vacation|time[\s-]?off|days?\s+off|"
+    r"working\s+day|weekends?|working\s+saturday|third\s+saturday|"
     r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+off)\b",
     re.IGNORECASE,
 )
@@ -97,6 +99,8 @@ _SCENARIO_INTENT = re.compile(
 
 # Intent -> substrings that identify the matching section title.
 _INTENT_SECTIONS = (
+    (re.compile(r"\bper\s+month\b|\bmonthly\b|\b2\s+(?:paid\s+)?leaves?\b.*\bmonth\b", re.IGNORECASE),
+     ("validity",)),
     (re.compile(r"\bannual\b|\bentitlement\b|\bentitled\b|\bhow\s+many\s+(?:paid\s+)?leaves?\b|"
                 r"\bpaid\s+leaves?\b|\bper\s+(?:calendar\s+)?year\b|\bannually\b", re.IGNORECASE),
      ("annual", "entitlement")),
@@ -227,16 +231,20 @@ def _parse_document(path: Path, raw: str) -> list:
 def _load_file_sections(path: Path) -> list:
     try:
         stat = path.stat()
-    except OSError:
-        return []
+    except OSError as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "policy_read_failed", "policy_files",
+                                        "policy_source_unavailable", exc)
+        raise ConfigError("Could not read the configured policy document.") from exc
     cached = _section_cache.get(str(path))
     signature = (stat.st_mtime_ns, stat.st_size)
     if cached and cached[0] == signature:
         return cached[1]
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
+    except OSError as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "policy_read_failed", "policy_files",
+                                        "policy_source_unavailable", exc)
+        raise ConfigError("Could not read the configured policy document.") from exc
     sections = _parse_document(path, raw)
     _section_cache[str(path)] = (signature, sections)
     return sections
@@ -298,6 +306,395 @@ def _holiday_dates(rows: list) -> set:
     return dates
 
 
+# ------------------------------------------------- holiday / weekend calendar
+# Deterministic answers grounded strictly in the "Gazetted Holidays" table
+# parsed above. The 3rd-Saturday rule comes from the policy's Working
+# Saturday Clarification section: the third Saturday of every month is a
+# working day; all other Saturdays (and every Sunday) are holidays.
+_WEEKDAY_NAMES = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_WEEKDAY_RE = r"(monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_ORDINAL_NUMBERS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+_MONTH_FULL = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11,
+    "december": 12,
+}
+_SPECIFIC_DATE_PHRASE = re.compile(
+    r"\b(?:is|was|will\s+be|shall)\b[^.?!]*\b(?:holiday|working|off|closed)\b"
+    r"|\b(?:holiday|working\s+day|off)\b[^.?!]*\bon\b"
+    r"|\bdo\s+we\b[^.?!]*\b(?:off|holiday|closed)\b"
+    r"|\bworking\s+saturday\b[^.?!]*\b(?:holiday|working|off|closed)\b",
+    re.IGNORECASE,
+)
+
+
+def _holiday_row_date(row, year):
+    """Calendar date for a gazetted-table row such as ``26-Jan``."""
+    if year is None:
+        return None
+    match = re.match(r"(\d{1,2})[-/\s]+([A-Za-z]{3,})", row.get("date", ""))
+    if not match:
+        return None
+    month = _MONTH_ABBR.get(match.group(2)[:3].lower())
+    if not month:
+        return None
+    try:
+        return date(year, month, int(match.group(1)))
+    except ValueError:
+        return None
+
+
+def _is_third_saturday(day) -> bool:
+    return day.weekday() == 5 and (day.day - 1) // 7 == 2
+
+
+def _third_saturday(year: int, month: int):
+    for day_number in range(15, 22):
+        candidate = date(year, month, day_number)
+        if candidate.weekday() == 5:
+            return candidate
+    return None  # pragma: no cover - a 3rd Saturday always falls in 15..21
+
+
+def _saturday_label(day) -> str:
+    if _is_third_saturday(day):
+        return "Working Saturday (3rd Saturday)"
+    return "Holiday (Saturday)"
+
+
+def _next_weekday(anchor, weekday: int, inclusive: bool = True):
+    delta = (weekday - anchor.weekday()) % 7
+    if delta == 0 and not inclusive:
+        delta = 7
+    return anchor + timedelta(days=delta)
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, ordinal: int):
+    found = []
+    current = date(year, month, 1)
+    while current.month == month:
+        if current.weekday() == weekday:
+            found.append(current)
+        current += timedelta(days=1)
+    return found[ordinal - 1] if len(found) >= ordinal else None
+
+
+def _shift_month(year: int, month: int, offset: int):
+    index = month - 1 + offset
+    return year + index // 12, index % 12 + 1
+
+
+_MONTH_WORD_RE = (
+    r"(january|february|march|april|may|june|july|august|september|october|"
+    r"november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)(?![a-z])"
+)
+
+
+def _explicit_date_from_text(text: str, anchor):
+    """Resolve ``19-dec``, ``19-dec-2026``, ``dec-19``, ``19/Dec/2026`` forms.
+
+    The shared extractor requires whitespace between the day number and the
+    month word, so hyphenated dates such as "19-dec" used to resolve to None
+    and fall through to generic policy sections.
+    """
+    cleaned = " ".join((text or "").lower().split())
+    match = re.search(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?(?!\d)[\s\-/]*{_MONTH_WORD_RE}"
+        r"(?:[\s,\-/]*(\d{4})(?!\d))?", cleaned)
+    if match:
+        month = _MONTH_FULL.get(match.group(2)) or _MONTH_ABBR.get(match.group(2)[:3])
+        if month:
+            try:
+                year = int(match.group(3)) if match.group(3) else anchor.year
+                return date(year, month, int(match.group(1)))
+            except ValueError:
+                return None
+    match = re.search(
+        rf"\b{_MONTH_WORD_RE}[\s\-/]+(\d{{1,2}})(?:st|nd|rd|th)?(?!\d)"
+        r"(?:[\s,\-/]*(\d{4})(?!\d))?", cleaned)
+    if match:
+        month = _MONTH_FULL.get(match.group(1)) or _MONTH_ABBR.get(match.group(1)[:3])
+        if month:
+            try:
+                year = int(match.group(3)) if match.group(3) else anchor.year
+                return date(year, month, int(match.group(2)))
+            except ValueError:
+                return None
+    return None
+
+
+def _specific_date_from_question(question: str, anchor):
+    """Resolve a single calendar date named in *question*, or None.
+
+    Supports explicit dates (delegated to the shared extractor), today /
+    tomorrow, ``this/next <weekday>``, ordinal weekdays (``third Saturday
+    of next month`` / ``of September 2026``) and a bare weekday meaning its
+    next occurrence on/after *anchor*.
+    """
+    text = " ".join((question or "").lower().split())
+    if not text:
+        return None
+
+    ordinal_match = re.search(
+        rf"\b(first|second|third|fourth|fifth)\s+{_WEEKDAY_RE}\b"
+        r"(?:\s+of\s+(this|next|last)\s+month|\s+of\s+([a-z]+)(?:\s+(\d{4}))?)?",
+        text,
+    )
+    if ordinal_match:
+        weekday = _WEEKDAY_NAMES[ordinal_match.group(2)]
+        ordinal = _ORDINAL_NUMBERS[ordinal_match.group(1)]
+        year, month = anchor.year, anchor.month
+        if ordinal_match.group(3) == "next":
+            year, month = _shift_month(year, month, 1)
+        elif ordinal_match.group(3) == "last":
+            year, month = _shift_month(year, month, -1)
+        elif ordinal_match.group(4):
+            month_name = ordinal_match.group(4)[:3]
+            month = _MONTH_FULL.get(ordinal_match.group(4)) or _MONTH_ABBR.get(month_name)
+            if not month:
+                return None
+            if ordinal_match.group(5):
+                year = int(ordinal_match.group(5))
+        return _nth_weekday_of_month(year, month, weekday, ordinal)
+
+    if re.search(r"\btomorrow\b", text):
+        return anchor + timedelta(days=1)
+    if re.search(r"\btoday\b", text):
+        return anchor
+
+    relative_match = re.search(rf"\b(this|next|coming|upcoming)\s+{_WEEKDAY_RE}\b", text)
+    if relative_match:
+        weekday = _WEEKDAY_NAMES[relative_match.group(2)]
+        inclusive = not (relative_match.group(1) == "next" and anchor.weekday() == weekday)
+        return _next_weekday(anchor, weekday, inclusive=inclusive)
+
+    explicit = _explicit_date_from_text(text, anchor)
+    if explicit is not None:
+        return explicit
+
+    try:
+        from .structured_query import _extract_date_from_question
+        exact = _extract_date_from_question(
+            question, anchor=datetime(anchor.year, anchor.month, anchor.day))
+    except Exception:
+        exact = None
+    if exact and exact[1] and exact[2]:
+        try:
+            return date(exact[0] or anchor.year, exact[1], exact[2])
+        except ValueError:
+            return None
+
+    weekday_match = re.search(rf"\b{_WEEKDAY_RE}\b", text)
+    if weekday_match and re.search(r"\b(?:holiday|working|off|closed|weekend)\b", text):
+        return _next_weekday(anchor, _WEEKDAY_NAMES[weekday_match.group(1)])
+    return None
+
+
+def _reference_date(question: str, anchor):
+    """Present date for upcoming queries: an explicit named date, else *anchor*."""
+    text = " ".join((question or "").lower().split())
+    if re.search(r"\btomorrow\b", text):
+        return anchor + timedelta(days=1)
+    if re.search(r"\btoday\b", text):
+        return anchor
+    explicit = _explicit_date_from_text(text, anchor)
+    if explicit is not None:
+        return explicit
+    try:
+        from .structured_query import _extract_date_from_question
+        exact = _extract_date_from_question(
+            question, anchor=datetime(anchor.year, anchor.month, anchor.day))
+    except Exception:
+        exact = None
+    if exact and exact[1] and exact[2]:
+        try:
+            return date(exact[0] or anchor.year, exact[1], exact[2])
+        except ValueError:
+            pass
+    return anchor
+
+
+def _is_specific_date_question(text: str) -> bool:
+    return bool(_SPECIFIC_DATE_PHRASE.search(text or ""))
+
+
+def _holiday_weekend_intent(question: str, text: str) -> bool:
+    """True when *question* is an upcoming-holiday/weekend or specific-date check."""
+    if re.search(r"\b(?:did\s+i|have\s+i)\b", text):
+        return False
+    if re.search(r"\b(?:take|took|taken)\b[^.?!]*\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me|my|mine)\b"
+                 r"|\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me)\b[^.?!]*\b(?:take|took|taken)\b", text):
+        return False
+    if _is_specific_date_question(text):
+        try:
+            return _specific_date_from_question(question, date.today()) is not None
+        except Exception:
+            return False
+    if re.search(r"\bholidays?\b", text) and re.search(
+            r"\b(?:upcoming|coming|next|this\s+month|this\s+week)\b", text):
+        return True
+    if re.search(r"\b(?:working\s+saturday|third\s+saturday)\b", text):
+        return True
+    if re.search(r"\bweekends?\b", text) and re.search(
+            r"\b(?:upcoming|next|this|coming|when)\b", text):
+        return True
+    if re.search(r"\bnext\s+(?:saturday|sunday|weekend)\b", text) and re.search(
+            r"\b(?:working|holiday|off|closed)\b", text):
+        return True
+    return False
+
+
+def _gazetted_on(day, year, rows):
+    for row in rows:
+        row_date = _holiday_row_date(row, year)
+        if row_date is not None and row_date == day:
+            return row
+        if year is None and (day.month, day.day) in _holiday_dates([row]):
+            return row
+    return None
+
+
+def _weekend_label(day, year, rows) -> str:
+    row = _gazetted_on(day, year, rows)
+    if row:
+        label = f"Gazetted holiday ({row['occasion']}"
+        if row.get("type"):
+            label += f", {row['type']}"
+        label += ")"
+        if day.weekday() == 5 and _is_third_saturday(day):
+            label += " — gazetted holiday takes precedence over the working-Saturday rule"
+        return label
+    if day.weekday() == 5:
+        return _saturday_label(day)
+    return "Holiday (Sunday)"
+
+
+def _specific_date_holiday_answer(question, year, rows, anchor):
+    """Answer 'Is <specific date> a holiday / working day?' from the policy table."""
+    text = " ".join((question or "").lower().split())
+    if not _is_specific_date_question(text):
+        return None
+    if not re.search(r"\b(?:holiday|working|off|closed|weekend)\b", text):
+        return None
+    # Wh-questions ask for a list/date identification, not a yes/no check:
+    # "Which Saturday is the working Saturday this month?" belongs to the
+    # upcoming-holidays answer below.
+    if re.search(r"\b(?:which|what|when)\b[^.?!]*\b(?:saturday|sunday|weekend|holidays?)\b", text):
+        return None
+    queried = _specific_date_from_question(question, anchor)
+    if queried is None:
+        return None
+    label = queried.strftime("%A, %d %b %Y")
+    row = _gazetted_on(queried, year, rows)
+    if row:
+        kind = row.get("type") or "Full Day"
+        lines = [f"Yes — {label} is a gazetted holiday ({row['occasion']}, {kind})."]
+        if queried.weekday() == 5 and _is_third_saturday(queried):
+            lines.append(
+                "Note: this is also the third Saturday of the month, which is normally a "
+                "working day, but the gazetted holiday takes precedence.")
+        return "\n".join(lines)
+    year_note = ""
+    if year is not None and queried.year != year:
+        year_note = (f" The policy document lists gazetted holidays for {year} only, "
+                     f"so please contact HR to confirm the {queried.year} list. ")
+    if queried.weekday() == 6:
+        return (f"Yes — {label} is a Sunday, so it is a weekend holiday."
+                + year_note)
+    if queried.weekday() == 5:
+        if _is_third_saturday(queried):
+            return (f"No — {label} is a Working Saturday (the third Saturday of the month, "
+                    f"which is a working day)." + year_note)
+        return (f"Yes — {label} is a Holiday (Saturday); only the third Saturday of a "
+                f"month is a working day." + year_note)
+    return (f"No — {label} is not a gazetted holiday and falls on a "
+            f"{queried.strftime('%A')}, so it is a working day." + year_note)
+
+
+def _upcoming_holidays_answer(question, year, rows, anchor):
+    """Upcoming gazetted holidays + next weekend, relative to the present date."""
+    text = " ".join((question or "").lower().split())
+    if re.search(r"\b(?:sandwich|clubb)", text):
+        return None
+    # Personal taken-leave questions belong to the records engine (attendance
+    # vs approved-leave reconciliation), not the company holiday calendar.
+    if re.search(r"\b(?:holidays?|leaves?)\b[^.?!]*\b(?:take|took|taken)\b[^.?!]*\b(?:i|me)\b"
+                 r"|\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me)\b[^.?!]*\b(?:take|took|taken)\b"
+                 r"|\b(?:take|took|taken)\b[^.?!]*\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me|my|mine)\b", text):
+        return None
+    triggered = (
+        re.search(r"\b(?:upcoming|coming)\b[^.?!]*\b(?:holidays?|weekend)\b", text)
+        or re.search(r"\b(?:holidays?|weekend)\b[^.?!]*\b(?:upcoming|coming)\b", text)
+        or re.search(r"\b(?:this|next)\s+(?:weekend|month|week)\b[^.?!]*\b(?:holidays?|weekend)?\b", text)
+        and re.search(r"\b(?:holidays?|weekend)\b", text)
+        or re.search(r"\bwhen\b[^.?!]*\b(?:holiday|weekend)\b", text)
+        or re.search(r"\bwhat\b[^.?!]*\bweekends?\b", text)
+        or re.search(r"\bworking\s+saturday\b", text)
+        or re.search(r"\bnext\s+(?:saturday|sunday)\b", text)
+        and re.search(r"\b(?:holiday|working|off|closed)\b", text)
+    )
+    if not triggered:
+        return None
+
+    asked_year = re.search(r"\b(20\d{2})\b", text)
+    if asked_year and year is not None and int(asked_year.group(1)) != year:
+        return (f"The official policy document lists gazetted holidays for {year} only. "
+                "Please contact HR for the holiday list for other years.")
+
+    reference = _reference_date(question, anchor)
+    calendar = [(row_date, row) for row in rows
+                if (row_date := _holiday_row_date(row, year)) is not None]
+    calendar.sort(key=lambda item: item[0])
+
+    if re.search(r"\bthis\s+month\b", text):
+        upcoming = [(d, r) for d, r in calendar
+                    if (d.year, d.month) == (reference.year, reference.month) and d >= reference]
+        heading = f"**Upcoming Holidays (in {reference.strftime('%B %Y')}, from {reference:%a, %d %b %Y}):**"
+        empty = f"No gazetted holidays in {reference.strftime('%B %Y')} on or after {reference:%d %b %Y}."
+    elif re.search(r"\bnext\s+month\b", text):
+        next_year, next_month = _shift_month(reference.year, reference.month, 1)
+        upcoming = [(d, r) for d, r in calendar if (d.year, d.month) == (next_year, next_month)]
+        month_label = date(next_year, next_month, 1).strftime("%B %Y")
+        heading = f"**Upcoming Holidays ({month_label}):**"
+        empty = f"No gazetted holidays in {month_label}."
+    else:
+        upcoming = [(d, r) for d, r in calendar if d >= reference]
+        heading = f"**Upcoming Holidays (from {reference:%a, %d %b %Y}):**"
+        empty = (f"No gazetted holidays remain in {year} on or after {reference:%d %b %Y}."
+                 if year is not None and reference.year == year
+                 else f"No gazetted holidays on or after {reference:%d %b %Y} in the policy table.")
+
+    lines = [heading]
+    if upcoming:
+        for row_date, row in upcoming:
+            kind = row.get("type") or "Full Day"
+            lines.append(f"- {row['occasion']} — {row_date:%a, %d %b %Y} "
+                         f"({row_date:%A}) — {kind}")
+    else:
+        lines.append(f"- {empty}")
+
+    saturday = _next_weekday(reference, 5)
+    sunday = _next_weekday(reference, 6)
+    lines.append("")
+    lines.append("**Upcoming Weekends:**")
+    lines.append(f"- {saturday:%a, %d %b %Y}, Saturday – {_weekend_label(saturday, year, rows)}")
+    lines.append(f"- {sunday:%a, %d %b %Y}, Sunday – {_weekend_label(sunday, year, rows)}")
+
+    if re.search(r"\bworking\s+saturday\b", text):
+        working = _third_saturday(reference.year, reference.month)
+        if working is not None:
+            lines.append(f"- Working Saturday this month: {working:%a, %d %b %Y} "
+                         f"({working:%A}) — Working Saturday (3rd Saturday)")
+
+    lines.append("")
+    lines.append("*Note: The third Saturday of every month is a working day. "
+                 "All other Saturdays are holidays.*")
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------- question detection
 def classify_leave_question(question: str):
     """-> "policy" | "combined" | "records" | None.
@@ -334,13 +731,28 @@ def classify_leave_question(question: str):
             return "combined"
         return "records"
 
+    # Personal taken-leave questions ("list all holidays I took this month")
+    # ask for the caller's own attendance/leave records, not the company
+    # calendar: route to the records engine, which reconciles attendance
+    # against approved leave and policy holidays/weekends.
+    if re.search(r"\b(?:holidays?|leaves?)\b[^.?!]*\b(?:take|took|taken)\b[^.?!]*\b(?:i|me)\b"
+                 r"|\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me)\b[^.?!]*\b(?:take|took|taken)\b"
+                 r"|\b(?:take|took|taken)\b[^.?!]*\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me|my|mine)\b", text):
+        return "records"
+
+    # Upcoming-holiday / weekend and specific-date checks ("Is 25 Dec a
+    # holiday?", "Is next Saturday working?") are answered deterministically
+    # from the gazetted table, never from the live holidays collection.
+    if _holiday_weekend_intent(question, text):
+        return "policy"
+
     if personal and _SPECIFIC_RULE.search(text) and not _SCENARIO_INTENT.search(text):
         return "combined"
 
     if policy or long_leave:
         return "policy"
 
-    if holiday and not re.search(r"\bupcoming\b", text):
+    if holiday:
         return "policy"
 
     if _NAMED_PERSON.search(question):
@@ -426,8 +838,9 @@ _HOLIDAY_ALIASES = {
 }
 
 
-def _holiday_answer(question, sections):
+def _holiday_answer(question, sections, anchor=None):
     """Direct answers for questions about a named holiday or weekday."""
+    anchor = anchor or date.today()
     year, rows = parse_holidays(sections)
     if not rows:
         return None
@@ -458,8 +871,14 @@ def _holiday_answer(question, sections):
         section = next((item for item in sections if "holiday" in item.title.lower()), None)
         return " ".join(lines), ([section] if section else [])
 
+    # "Which holidays fall on a Saturday?" (list by weekday) must not swallow
+    # specific-date questions such as "Is next Saturday a holiday?".
     day_match = re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", text)
-    if day_match and re.search(r"\b(?:holidays?|gazetted)\b", text):
+    is_weekday_list = bool(day_match and re.search(
+        r"\b(?:which|what|list)\b[^.?!]*\bholidays?\b"
+        rf"|\bholidays?\s+(?:that\s+)?(?:fall|falls|fell)\s+on\s+(?:a|an)\s+{day_match.group(1) if day_match else ''}"
+        r"|\bholidays?\s+on\s+(?:a|an)\s+\w+", text))
+    if day_match and is_weekday_list and re.search(r"\b(?:holidays?|gazetted)\b", text):
         day = day_match.group(1).title()
         filtered = [row for row in rows if row.get("day", "").strip().lower() == day.lower()]
         if filtered:
@@ -469,6 +888,19 @@ def _holiday_answer(question, sections):
                 lines.append(f"- {row['occasion']} — {row['date']} ({row.get('type') or 'Full Day'})")
             section = next((item for item in sections if "holiday" in item.title.lower()), None)
             return "\n".join(lines), ([section] if section else [])
+
+    specific = _specific_date_holiday_answer(question, year, rows, anchor)
+    if specific:
+        section = next((item for item in sections if "holiday" in item.title.lower()), None)
+        return specific, ([section] if section else [])
+
+    upcoming = _upcoming_holidays_answer(question, year, rows, anchor)
+    if upcoming:
+        section = next((item for item in sections if "holiday" in item.title.lower()), None)
+        working = next((item for item in sections
+                        if "working saturday" in item.title.lower()), None)
+        matched = [item for item in (section, working) if item is not None]
+        return upcoming, matched
     return None
 
 
@@ -504,6 +936,20 @@ def _scenario_answer(question, sections):
                       "weekend/holiday may be counted as Sandwich Leave.")
         return answer, matched
 
+    # Section 4 (Leave Validity): 2 paid leaves accumulate per month, so 6 paid
+    # leaves accumulate over 3 months and may be requested as 6 consecutive
+    # days, with prior TL + Management approval.
+    if (re.search(r"\baccumulat\w*", text) and re.search(r"\b(?:6|six)\b", text)) or \
+            re.search(r"\b(?:6|six)\s+(?:paid\s+)?leaves?\b[^.?!]*\b(?:together|at once|consecutive)\b", text) or \
+            re.search(r"\buse all\s+(?:6|six)\b", text):
+        matched = _sections_matching(sections, "validity", "approval")
+        return ("Yes. Employees receive 2 paid leave days per month, so 6 paid leaves accumulate "
+                "over 3 months, and unused paid leaves can be carried forward for a maximum of "
+                "3 months. Employees accumulating 6 paid leaves over 3 months may request to use "
+                "all 6 consecutive days at once. Availing 6 consecutive paid leave days requires "
+                "prior approval from both the Team Leader (TL) and the Management Team, subject "
+                "to business requirements."), matched
+
     if re.search(r"\b(?:team leader|management)\b", text) and re.search(r"\b(?:approv|confirm)", text):
         matched = _sections_matching(sections, "approval")
         if re.search(r"\b(?:more than 3|six days|five days|four days|3\+|consecutive)\b", text):
@@ -519,24 +965,34 @@ def _scenario_answer(question, sections):
         return _approval_rule(requested_days), matched
 
     if re.search(r"\b(?:three months|two months|months old|expired|expire|expiry|still valid|"
-                 r"still take|unused|lose|lost|carry[\s-]*forward|end of (?:the )?year|"
+                 r"still take|unused|lose|lost|carry[\s-]*forward|accumulat\w*|end of (?:the )?year|"
                  r"couldn'?t use|could not use|use it)\b", text):
         matched = _sections_matching(sections, "validity", "carry")
         personal_check = bool(_PERSONAL_DATA_REQUEST.search(question)) or bool(
             re.search(r"\b(?:whether|any of them|check|show)\b", text))
         if personal_check:
-            answer = ("Approved leave must be used within three (3) months from the date of approval; "
-                      "after that, unused leave lapses unless Management explicitly approves carry-forward.")
+            answer = ("Unused paid leave can be carried forward for a maximum of 3 months; any "
+                      "unused paid leave remaining after the 3-month carry-forward period "
+                      "automatically expires. Please check your credited leave balance with HR "
+                      "to confirm expiry for your specific credits.")
         elif re.search(r"\b(?:more than three months|three months old|expired|expire|expiry)\b", text):
-            answer = ("No. Approved leave must be used within three (3) months from the date of approval. "
-                      "After three months, unused leave lapses, and accumulation or carry-forward is not "
-                      "permitted unless Management explicitly approves it.")
-        elif re.search(r"\b(?:unused|lose|lost|end of (?:the )?year|carry[\s-]*forward)\b", text):
-            answer = ("Unused leave beyond the three-month validity period lapses. Accumulation or "
-                      "carry-forward is not permitted unless explicitly approved by Management.")
+            answer = ("Unused paid leave can be carried forward for a maximum of 3 months. Any "
+                      "unused paid leave remaining after the 3-month carry-forward period will "
+                      "automatically expire, so leave unused beyond that period is no longer "
+                      "available to use.")
+        elif re.search(r"\b(?:unused|lose|lost|end of (?:the )?year|carry[\s-]*forward|accumulat\w*)\b", text):
+            lead = "" if re.search(r"\bwhat\b", text) else "Yes. "
+            answer = (lead + "Unused paid leaves can be carried forward for a maximum of 3 months. "
+                      "Any unused paid leave remaining after the 3-month carry-forward period "
+                      "automatically expires. Employees receive 2 paid leave days per month "
+                      "(24 paid leaves per calendar year), and accumulating 6 paid leaves over "
+                      "3 months allows a request to use all 6 consecutive days at once, with "
+                      "prior approval from both the Team Leader (TL) and the Management Team.")
         else:
-            answer = ("Yes, provided it is within three (3) months from the date of approval. Approved "
-                      "leave must be used within three months; after that, unused leave lapses.")
+            answer = ("Unused paid leave remains available within the carry-forward window: it "
+                      "can be carried forward for a maximum of 3 months (subject to approval), "
+                      "and any unused leave remaining after that 3-month period automatically "
+                      "expires.")
         return answer, matched
 
     if re.search(r"\b(?:more than 3|six days|five days|four days|consecutive)\b", text) \
@@ -586,11 +1042,11 @@ def _not_found():
     )
 
 
-def _policy_body(question: str, sections: list):
+def _policy_body(question: str, sections: list, anchor=None):
     text = question.lower()
     if re.search(r"\bleave\s+types?\b|\btypes?\s+of\s+(?:paid\s+)?leave\b", text):
         return None, []
-    holiday = _holiday_answer(question, sections)
+    holiday = _holiday_answer(question, sections, anchor=anchor)
     if holiday:
         direct, matched = holiday
         return direct, matched
@@ -652,8 +1108,8 @@ def _policy_body(question: str, sections: list):
     return "\n".join(lines), matched
 
 
-def _answer_policy(question: str, sections: list):
-    body, matched = _policy_body(question, sections)
+def _answer_policy(question: str, sections: list, anchor=None):
+    body, matched = _policy_body(question, sections, anchor=anchor)
     if body is None:
         return _not_found()
     return _result(body, matched)
@@ -662,6 +1118,8 @@ def _answer_policy(question: str, sections: list):
 def _personal_leave_records(scope):
     if scope is None or not getattr(scope, "user_id", "") or scope.user_id.startswith("guest:"):
         return "Your leave records are not available for this account.", []
+    if not getattr(scope, "workspace_id", None):
+        return "Select a workspace to view your leave records.", []
     try:
         from . import structured_query
         result = structured_query._leave_requests_answer(
@@ -670,9 +1128,10 @@ def _personal_leave_records(scope):
             is_admin=getattr(scope, "is_admin", False),
             workspace_id=getattr(scope, "workspace_id", None),
         )
-    except Exception:
-        logger.exception("Could not read personal leave records for the policy check")
-        result = None
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "personal_records_failed", "leave_records",
+                                        "database_unavailable", exc)
+        raise
     if result is None:
         return "No leave request records are available.", []
     text = result.direct_answer or "No leave request records are available."
@@ -730,11 +1189,12 @@ def _assess_leave(question: str, sections: list) -> str:
         findings.append(f"The request covers {days} consecutive day(s), so approval from the Team Leader is required.")
     touched, current = [], start
     while current.date() <= end.date():
-        if current.weekday() >= 5:
-            touched.append(current.strftime("%d %b %Y") + " (weekend)")
-        if ((current.month, current.day) in holidays
-                and (holiday_year is None or current.year == holiday_year)):
-            touched.append(current.strftime("%d %b %Y") + " (public holiday)")
+        current_day = current.date()
+        if _is_non_working_day(current_day, holidays, holiday_year):
+            is_gazetted = ((current_day.month, current_day.day) in holidays
+                           and (holiday_year is None or current_day.year == holiday_year))
+            kind = "public holiday" if is_gazetted else "weekend"
+            touched.append(current.strftime("%d %b %Y") + f" ({kind})")
         current += timedelta(days=1)
     if touched:
         findings.append("The dates touch a weekend or public holiday (" + ", ".join(touched[:5]) + "), "
@@ -749,8 +1209,8 @@ def _assess_leave(question: str, sections: list) -> str:
     return " ".join(findings)
 
 
-def _answer_combined(question: str, sections: list, scope, history=None):
-    body, matched = _policy_body(question, sections)
+def _answer_combined(question: str, sections: list, scope, history=None, anchor=None):
+    body, matched = _policy_body(question, sections, anchor=anchor)
     records_text, record_sources = _personal_leave_records(scope)
     assessment = _combined_assessment(question, sections, _personal_leave_docs(scope))
     parts = ["**Company Leave Policy**", body or "The official policy does not specify this rule.",
@@ -773,16 +1233,23 @@ _WORD_NUMBERS = {
 def _personal_leave_docs(scope):
     if scope is None or not getattr(scope, "user_id", "") or scope.user_id.startswith("guest:"):
         return []
+    workspace_id = getattr(scope, "workspace_id", None)
+    if not workspace_id:
+        return []
     try:
         from . import mongo_service, structured_query
         db = mongo_service.traced_db()
         if "leaverequests" not in db.list_collection_names():
             return []
-        query = {"requester": {"$in": structured_query._id_variants([scope.user_id])}}
+        query = structured_query._and_merge(
+            {"requester": {"$in": structured_query._id_variants([scope.user_id])}},
+            structured_query._workspace_filter("leaverequests", workspace_id, db),
+        )
         return list(db["leaverequests"].find(query).sort("startDate", -1).limit(100))
-    except Exception:
-        logger.exception("Could not read personal leave records for the policy check")
-        return []
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "personal_records_failed", "leave_records",
+                                        "database_unavailable", exc)
+        raise
 
 
 def _as_date(value):
@@ -865,9 +1332,13 @@ def _approval_rule(days):
 
 
 def _is_non_working_day(day, holidays, holiday_year):
-    if day.weekday() >= 5:
+    gazetted = ((day.month, day.day) in holidays
+                and (holiday_year is None or day.year == holiday_year))
+    if day.weekday() == 6:  # Sunday
         return True
-    return (day.month, day.day) in holidays and (holiday_year is None or day.year == holiday_year)
+    if day.weekday() == 5:  # Saturday: holiday unless it is the 3rd Saturday
+        return gazetted or not _is_third_saturday(day)
+    return gazetted
 
 
 def _add_months(day, months):
@@ -889,13 +1360,17 @@ def _validity_findings(approved):
                 break
         if approval and today > _add_months(approval, 3):
             findings.append(
-                f"{_leave_label(doc)} was approved around {approval:%d %b %Y}, more than 3 months ago; "
-                "under the policy it may have lapsed unless it was used or Management approved carry-forward."
+                f"{_leave_label(doc)} was approved around {approval:%d %b %Y}, more than 3 months ago. "
+                "Under the Leave Validity policy, unused paid leave can be carried forward for a "
+                "maximum of 3 months and any unused leave remaining after that period automatically "
+                "expires; expiry depends on the unused credited leave's carry-forward period, so "
+                "please confirm with HR whether the underlying credited leave was used or expired."
             )
     if not findings and approved:
         findings.append(
-            "Your leave records do not include an approval date, so I cannot confirm whether any approved "
-            "leave has expired; please check with HR."
+            "I cannot confirm leave expiry from your approved-request records alone: unused paid "
+            "leave can be carried forward for a maximum of 3 months and then automatically "
+            "expires. Please check your credited balance with HR."
         )
     return findings
 
@@ -998,10 +1473,12 @@ def _combined_assessment(question, sections, docs):
     return " ".join(findings)
 
 
-def answer(question: str, scope=None, history=None, kind=None):
+def answer(question: str, scope=None, history=None, kind=None, today=None):
     """Answer a company-policy question from the official document.
 
     Returns a result dict, or None when the question is not a policy question.
+    *today* optionally fixes the present date used for upcoming-holiday and
+    relative-date ("tomorrow", "next Saturday") calculations.
     """
     if not getattr(settings, "POLICY_ENABLED", True):
         return None
@@ -1022,10 +1499,11 @@ def answer(question: str, scope=None, history=None, kind=None):
         label = getattr(settings, "POLICY_SOURCE_LABEL", "Stark Edge Leave Policy")
         return _result(f"The official {label} is not available right now. Please contact HR or your Team Leader.",
                        [], code="NO_DATA")
+    anchor = today or date.today()
     if kind == "combined":
-        result = _answer_combined(effective_question, sections, scope, history)
+        result = _answer_combined(effective_question, sections, scope, history, anchor=anchor)
     else:
-        result = _answer_policy(effective_question, sections)
+        result = _answer_policy(effective_question, sections, anchor=anchor)
     result["timings_ms"] = {"total": round((time.perf_counter() - started) * 1000)}
     return result
 
@@ -1108,9 +1586,10 @@ def policy_chunk_ids() -> frozenset:
         return _policy_ids_cache
     try:
         _policy_ids_cache = embedding_store.find_ids_by_collection(collection_name())
-    except Exception:
-        logger.warning("Could not read policy chunk ids from Qdrant", exc_info=True)
-        _policy_ids_cache = frozenset()
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "policy_index_lookup_failed", "qdrant",
+                                        "vector_store_unavailable", exc)
+        raise
     return _policy_ids_cache
 
 

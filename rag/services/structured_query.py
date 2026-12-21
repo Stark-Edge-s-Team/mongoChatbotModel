@@ -25,7 +25,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,10 +33,20 @@ from django.utils import timezone
 
 from bson import ObjectId
 from django.conf import settings
+from pymongo.errors import PyMongoError
 
-from . import authorization_service, cache_service, document_converter, embedding_store, llm_service, mongo_service, relationships
+from . import (
+    authorization_service,
+    cache_service,
+    document_converter,
+    embedding_store,
+    llm_service,
+    mongo_service,
+    relationships,
+    retrieval_logger,
+)
 from .document_converter import EXTRA_NAME_FIELDS, HEX24, NAME_FIELDS, humanize_key, is_sensitive, strip_id_suffix, strip_html, to_ist, to_ist_str, to_ist_time_str
-from .exceptions import ChatbotError
+from .exceptions import ChatbotError, MongoServiceError
 from .relationships import _norm, _singular
 
 logger = logging.getLogger(__name__)
@@ -122,11 +132,16 @@ def _scalars(doc, path="", depth=0):
         yield path, doc
 
 
-def _build(resolver=None) -> dict:
+def _build(resolver=None, db=None) -> dict:
     """Sample every collection. This is the slow part (it probes id fields), so it runs at ingest, not per question."""
-    db = mongo_service.traced_db()
-    names = [name for name in mongo_service.list_collections()
-             if not mongo_service.is_blocked_collection(name)]
+    db = mongo_service.traced_db() if db is None else db
+    excluded = {str(name).strip().lower() for name in settings.EXCLUDE_COLLECTIONS}
+    names = sorted(
+        name for name in db.list_collection_names()
+        if not name.startswith("system.") and name.lower() not in excluded
+        and not mongo_service.is_blocked_collection(name)
+        and name.lower() != "rag_embeddings"
+    )
     _memory.set("names", names)
     resolver = resolver or relationships.RelationshipResolver(db, names)
     catalog = {}
@@ -135,8 +150,11 @@ def _build(resolver=None) -> dict:
             total = db[name].estimated_document_count()
             samples = list(db[name].find({}).limit(SAMPLE_DOCS))
         except Exception as exc:
-            logger.warning("Catalog: skipping %s (%s)", name, type(exc).__name__)
-            continue
+            logger.error("event=catalog_collection_read_failed component=structured_query exception_type=%s",
+                         type(exc).__name__)
+            if isinstance(exc, PyMongoError):
+                raise MongoServiceError("Could not read the data catalog from MongoDB.") from exc
+            raise
         if not samples:
             continue
         resolver.prefetch(name, samples)
@@ -154,16 +172,18 @@ def _build(resolver=None) -> dict:
                     meta["ref"] = target
                     meta["types"].add("ref")
                     continue
-                kind = "bool" if isinstance(value, bool) else "num" if isinstance(value, (int, float)) else "str"
+                kind = (
+                    "bool" if isinstance(value, bool)
+                    else "date" if isinstance(value, (datetime, date))
+                    else "num" if isinstance(value, (int, float))
+                    else "str"
+                )
                 meta["types"].add(kind)
                 text = " ".join(str(value).split())[:30]
                 if kind == "str" and text and text not in meta["values"] and len(meta["values"]) < 6:
                     meta["values"].append(text)
         valid = set(fields)
-        try:   # field names seen on ALL ingested documents, not just the sample
-            valid |= embedding_store.distinct_field_names(name)
-        except Exception:
-            pass
+        valid |= embedding_store.distinct_field_names(name)
         catalog[name] = {"count": total, "fields": fields, "valid": sorted(valid)}
     return catalog
 
@@ -217,19 +237,22 @@ def _refresh_in_background():
         global _refreshing
         try:
             build_catalog(force=True)
-        except Exception:
-            logger.exception("Background catalog refresh failed")
+        except Exception as exc:
+            retrieval_logger.log_diagnostic(logger, logging.ERROR, "background_refresh_failed",
+                                            "structured_catalog", "catalog_refresh_failed", exc)
         finally:
             _refreshing = False
 
     threading.Thread(target=work, daemon=True, name="catalog-refresh").start()
 
 
-def build_catalog(force: bool = False, resolver=None) -> dict:
+def build_catalog(force: bool = False, resolver=None, db=None) -> dict:
     """
     Return the catalog: memory -> saved file -> build (slow, once). `ingest` calls this with force=True.
     A file older than CATALOG_MAX_AGE_HOURS is still used right away and refreshed in the background.
     """
+    if db is not None:
+        return _build(resolver=resolver, db=db)
     path = _catalog_path()
     stamp = _stamp(path)
     mem = _memory.get("catalog")
@@ -272,7 +295,7 @@ COLLECTION_DESCRIPTIONS = {
     "leavetypes": "leave categories",
 }
 
-CATALOG_TYPES = {"str": "string", "num": "number", "bool": "boolean", "ref": "reference"}
+CATALOG_TYPES = {"str": "string", "num": "number", "bool": "boolean", "date": "date", "ref": "reference"}
 
 NOISY_FIELD_PREFIXES = (
     "pushSubscription", "pushSubscriptions", "settings.notifications",
@@ -590,20 +613,6 @@ def _uncompleted_projects_answer(question: str, workspace_id=None):
         {"isArchived": {"$ne": True}},
     )
     collection = db["boards"]
-    if project_type is None:
-        values = sorted(
-            {str(value).strip() for value in collection.distinct("projectType", flt)
-             if value is not None and str(value).strip()},
-            key=str.casefold,
-        )
-        answer = ("Project types: " + ", ".join(values) + ".") if values else "No project types were found."
-        return ExactResult(
-            collection="boards", total=len(values), records=[],
-            conditions="distinct projectType values in the requested workspace",
-            complete=True, source="project-type-rule", operation="list",
-            direct_answer=answer, timings={"db": 0},
-        )
-
     total = _count(collection, flt)
     docs = list(collection.find(flt).sort("name", 1).limit(settings.STRUCT_MAX_RECORDS))
     records = []
@@ -702,10 +711,7 @@ def mentions_collection(question: str) -> bool:
     """True when the question uses a collection name or alias (e.g. 'projects', 'boards', 'tasks')."""
     if re.search(r"\bleave\s+(?:requests?|applications?)\b", question, re.IGNORECASE):
         return True
-    try:
-        names = known_collections()
-    except ChatbotError:
-        return False
+    names = known_collections()
     words = set(re.findall(r"[a-z0-9]+", question.lower()))
     singular_words = {_singular(w) for w in words}
     aliases = get_aliases()
@@ -944,6 +950,17 @@ _WORKSPACE_TITLE_PATTERN = re.compile(
     r"head of [a-z][a-z -]*)\s+(?:of|at|for|in)\s+(.+?)[?.!]*\s*$",
     re.IGNORECASE,
 )
+_WORKSPACE_ROLE_PATTERN = re.compile(
+    r"^\s*who\s+(?:is|are)\s+(?:the\s+|a\s+|an\s+)?"
+    r"([a-z][a-z0-9 &/-]*?)\s+(?:at|in|for|of)\s+(.+?)[?.!]*\s*$",
+    re.IGNORECASE,
+)
+_WORKSPACE_ROLE_LABEL_PATTERN = re.compile(
+    r"^\s*who\s+(?:has|have|holds?|hold)\s+(?:the\s+)?"
+    r"(?:role|job\s*title|title|designation)\s+(?:of\s+)?"
+    r"([a-z][a-z0-9 &/-]*?)\s+(?:at|in|for|of)\s+(.+?)[?.!]*\s*$",
+    re.IGNORECASE,
+)
 
 
 def normalize_role_lookup_question(question: str) -> str:
@@ -957,32 +974,51 @@ def normalize_role_lookup_question(question: str) -> str:
 
 def is_workspace_role_question(question: str) -> bool:
     return bool(_WORKSPACE_ADMIN_PATTERN.fullmatch(question or "")
-                or _WORKSPACE_TITLE_PATTERN.fullmatch(question or ""))
+                or _WORKSPACE_TITLE_PATTERN.fullmatch(question or "")
+                or _WORKSPACE_ROLE_PATTERN.fullmatch(question or "")
+                or _WORKSPACE_ROLE_LABEL_PATTERN.fullmatch(question or ""))
 
 
 def _workspace_role_answer(question: str, workspace_id=None):
     """Resolve workspace membership roles or job titles through their stored references."""
     match = (_WORKSPACE_ADMIN_PATTERN.fullmatch(question or "")
-             or _WORKSPACE_TITLE_PATTERN.fullmatch(question or ""))
+             or _WORKSPACE_TITLE_PATTERN.fullmatch(question or "")
+             or _WORKSPACE_ROLE_PATTERN.fullmatch(question or "")
+             or _WORKSPACE_ROLE_LABEL_PATTERN.fullmatch(question or ""))
     if not match:
         return None
 
     role, workspace_name = match.groups()
-    title_lookup = bool(_WORKSPACE_TITLE_PATTERN.fullmatch(question or ""))
+    general_role_lookup = bool(
+        _WORKSPACE_ROLE_PATTERN.fullmatch(question or "")
+        or _WORKSPACE_ROLE_LABEL_PATTERN.fullmatch(question or "")
+    )
+    role = re.sub(r"^(?:the|a|an)\s+", "", role.strip(), flags=re.IGNORECASE)
     workspace_name = workspace_name.strip(" .'-")
     if not workspace_name:
         return None
 
     db = mongo_service.traced_db()
     tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
+    if not tokens:
+        return None
     name_filter = {"$and": [
-        {"name": {"$regex": re.escape(token), "$options": "i"}} for token in tokens
+        {"$or": [
+            {field: {"$regex": re.escape(token), "$options": "i"}}
+            for field in ("name", "title")
+        ]} for token in tokens
     ]}
     filters = [name_filter, {"isActive": {"$ne": False}}, {"status": {"$ne": "inactive"}}]
     if workspace_id:
         filters.append({"_id": {"$in": _id_variants([workspace_id])}})
     workspaces = list(db["workspaces"].find(_and_merge(*filters)).limit(10))
     if not workspaces:
+        b_clauses = [name_filter]
+        b_ws_flt = _workspace_filter("boards", workspace_id, db)
+        if b_ws_flt:
+            b_clauses.append(b_ws_flt)
+        if db["boards"].find_one(_and_merge(*b_clauses), {"_id": 1}):
+            return None
         return ExactResult(
             collection="workspaces", total=0, records=[], conditions=f"workspace = {workspace_name}",
             complete=True, source="workspace-owner", operation="lookup",
@@ -1001,32 +1037,98 @@ def _workspace_role_answer(question: str, workspace_id=None):
 
     workspace = workspaces[0]
     ws_name = workspace.get("name") or workspace.get("title") or workspace_name
-    memberships = list(db["workspacememberships"].find({
-        "workspace": {"$in": _id_variants([workspace["_id"]])},
-    }))
-    memberships = [m for m in memberships if not m.get("status") or str(m["status"]).casefold() == "active"]
+    ws_variants = _id_variants([workspace["_id"]])
+    memberships = []
+    inactive_membership_user_ids = set()
+    user_ids = [
+        doc["_id"] for doc in db["users"].find(_direct_ws_condition(ws_variants), {"_id": 1})
+    ]
+    for collection_name in ("workspacememberships", "memberships"):
+        for membership in db[collection_name].find(_direct_ws_condition(ws_variants)):
+            status = membership.get("status")
+            if status is not None and str(status).strip().casefold() != "active":
+                for field in _WS_USER_FIELDS:
+                    if membership.get(field) is not None:
+                        inactive_membership_user_ids.add(str(membership[field]))
+                continue
+            memberships.append(membership)
+            for field in _WS_USER_FIELDS:
+                if membership.get(field) is not None:
+                    user_ids.extend(_id_variants([membership[field]]))
+
+    builtin_roles = {"admin", "administrator", "manager", "hr", "employee", "owner", "member"}
     role_ids = [m["roleId"] for m in memberships if m.get("roleId") is not None]
+    role_ids.extend(
+        m["role"] for m in memberships
+        if m.get("role") is not None
+        and (
+            not isinstance(m["role"], str)
+            or m["role"].strip().casefold() not in builtin_roles
+        )
+    )
     role_names = {}
     if role_ids:
-        for item in db["roles"].find({"_id": {"$in": _id_variants(role_ids)}}, {"name": 1, "slug": 1}):
-            role_names[str(item["_id"])] = item.get("name") or item.get("slug") or ""
-    user_ids = [m["user"] for m in memberships if m.get("user") is not None]
-    users = list(db["users"].find({"_id": {"$in": _id_variants(user_ids)}})) if user_ids else []
+        for item in db["roles"].find(
+            {"_id": {"$in": _id_variants(role_ids)}},
+            {"name": 1, "code": 1, "slug": 1, "title": 1},
+        ):
+            role_names[str(item["_id"])] = (
+                item.get("name") or item.get("code") or item.get("slug") or item.get("title") or ""
+            )
+    user_ids = _id_variants(user_ids)
+    user_projection = {
+        field: 1 for field in (
+            "name", "displayName", "fullName", "full_name", "firstName", "lastName",
+            "email", "role", "title", "jobTitle", "job_title", "designation", "position",
+        )
+    }
+    users = list(db["users"].find({"_id": {"$in": user_ids}}, user_projection)) if user_ids else []
     users_by_id = {str(user["_id"]): user for user in users}
 
     role_key = "admin" if role.lower().startswith("admin") else role.strip()
-    role_pattern = re.compile(re.escape(role_key), re.IGNORECASE)
+    role_pattern = (
+        re.compile(r"\badmin(?:istrator)?\b", re.IGNORECASE)
+        if role_key.casefold() in {"admin", "administrator"}
+        else re.compile(rf"(?<!\w){re.escape(role_key)}(?!\w)", re.IGNORECASE)
+    )
     matched = {}
     for membership in memberships:
-        user_id = str(membership.get("user", ""))
-        user = users_by_id.get(user_id)
-        if not user:
+        membership_role = membership.get("role")
+        role_reference = membership.get("roleId") or membership_role
+        if membership.get("roleId") is not None or not isinstance(membership_role, str):
+            membership_role = role_names.get(str(role_reference), "")
+        elif membership_role.strip().casefold() not in builtin_roles:
+            membership_role = role_names.get(str(role_reference), membership_role)
+        if not role_pattern.search(str(membership_role)):
             continue
-        membership_role = membership.get("role") or role_names.get(str(membership.get("roleId", "")), "")
-        title = str(user.get("title") or "")
-        if ((title_lookup and role_pattern.search(title))
-                or role_pattern.search(str(membership_role))):
-            matched[user_id] = (user, membership_role, title)
+        for field in _WS_USER_FIELDS:
+            value = membership.get(field)
+            if value is None:
+                continue
+            user_id = str(value)
+            user = users_by_id.get(user_id)
+            if user:
+                title = str(user.get("title") or user.get("jobTitle") or user.get("job_title") or "")
+                matched[user_id] = (user, membership_role, title)
+
+    for user in users:
+        user_id = str(user["_id"])
+        if user_id in matched or user_id in inactive_membership_user_ids:
+            continue
+        if role_key.casefold() in {"admin", "administrator"}:
+            continue
+        profile_roles = [
+            user.get("title"), user.get("jobTitle"), user.get("job_title"),
+            user.get("designation"), user.get("position"),
+        ]
+        profile_roles.insert(0, user.get("role"))
+        matching_role = next(
+            (str(value) for value in profile_roles if value and role_pattern.search(str(value))),
+            None,
+        )
+        if matching_role:
+            title = str(user.get("title") or user.get("jobTitle") or user.get("job_title") or "")
+            matched[user_id] = (user, matching_role, title)
 
     if not matched and role_key.casefold() == "owner" and workspace.get("owner") is not None:
         owner = db["users"].find_one({"_id": {"$in": _id_variants([workspace["owner"]])}})
@@ -1036,15 +1138,24 @@ def _workspace_role_answer(question: str, workspace_id=None):
     records = []
     names = []
     for user, member_role, title in matched.values():
-        name = (user.get("name") or user.get("displayName") or user.get("fullName")
-                or user.get("full_name") or user.get("email") or "a team member")
+        name = (
+            user.get("name") or user.get("displayName") or user.get("fullName")
+            or user.get("full_name")
+            or f"{user.get('firstName', '')} {user.get('lastName', '')}".strip()
+            or user.get("email") or "a team member"
+        )
         names.append(name)
         records.append({"document_id": str(user.get("_id", "")), "name": name,
                         "text": f"Name: {name}; Workspace role: {member_role}; Job title: {title}; Workspace: {ws_name}"})
-    if names:
+    if names and general_role_lookup:
+        answer = (
+            f"{', '.join(names)} {('is' if len(names) == 1 else 'are')} listed with the "
+            f"{role} role at {ws_name}."
+        )
+    elif names:
         answer = f"{', '.join(names)} {('is' if len(names) == 1 else 'are')} the {role.lower()}{'' if len(names) == 1 else 's'} of {ws_name}."
     else:
-        answer = f"I found the {ws_name} workspace, but no active member is recorded with the {role.lower()} role or title."
+        answer = f"I found the {ws_name} workspace, but no active member is recorded with the {role} role or title."
 
     return ExactResult(
         collection="workspaces + users", total=len(records), records=records,
@@ -1053,42 +1164,110 @@ def _workspace_role_answer(question: str, workspace_id=None):
     )
 
 
+_WORKSPACE_ROLE_LIST_PATTERN = re.compile(
+    r"^\s*(?:list|show|give\s+me)\s+(?:the\s+)?(?:all\s+)?(?:active\s+)?members\s+"
+    r"(?:who\s+)?(?:have|with)\s+(?:the\s+)?([a-z][a-z0-9 &/-]*?)\s+role"
+    r"(?:\s+(?:at|in|of)\s+(.+?))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _workspace_role_members_list_answer(question: str, workspace_id: str = None):
+    match = _WORKSPACE_ROLE_LIST_PATTERN.fullmatch(question or "")
+    if not match or not workspace_id:
+        return None
+    role, requested_workspace = match.groups()
+    db = mongo_service.traced_db()
+    workspace = db["workspaces"].find_one(
+        {"_id": {"$in": _id_variants([workspace_id])}},
+        {"_id": 1, "name": 1, "title": 1},
+    )
+    if not workspace:
+        return None
+    workspace_name = workspace.get("name") or workspace.get("title") or str(workspace["_id"])
+    if requested_workspace:
+        requested = " ".join(requested_workspace.casefold().split())
+        if requested not in {
+            "our workspace", "my workspace", "this workspace", "the workspace",
+            "current workspace", "company", "our company", "the company",
+            "company workspace", "the company workspace",
+        }:
+            workspace_name = requested_workspace.strip(" .,'\"!?-")
+    result = _workspace_role_answer(
+        f"Who has role {role} at {workspace_name}?", workspace_id=workspace_id,
+    )
+    if result is not None:
+        result.operation = "list"
+        result.source = "workspace-role-list"
+    return result
+
+
 _WORKSPACE_EMPLOYEE_COUNT_PATTERN = re.compile(
     r"\b(?:how\s+many|count(?:\s+of)?|number\s+of|total\s+number\s+of)\s+"
-    r"(?:the\s+)?(?:employees|staff|users|members)\s+(?:are\s+)?"
+    r"(?:the\s+)?(?:(?:active|current)\s+)?(?:employees|staff|users|members)\s+"
+    r"(?:are\s+(?:there\s+)?)?"
     r"(?:in|at|within|of)\s+(?:the\s+)?(.+?)\s*[?.!]*$",
     re.IGNORECASE,
 )
 _WORKSPACE_EMPLOYEE_LIST_PATTERN = re.compile(
-    r"\b(?:list|show|give\s+me)\s+(?:the\s+)?(?:of\s+)?(?:all\s+)?(?:employees|staff|users|members)\s+"
+    r"\b(?:list|show|give\s+me)\s+(?:the\s+)?(?:of\s+)?(?:all\s+)?"
+    r"(?:(?:active|current)\s+)?(?:employees|staff|users|members)\s+"
     r"(?:in|at|within|of)\s+(?:the\s+)?(.+?)\s*[?.!]*$",
     re.IGNORECASE,
 )
 
 
+def _workspace_question_filter(workspace_name: str, workspace_id: str = None):
+    tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
+    if not tokens:
+        return None
+    normalized = " ".join(workspace_name.casefold().split())
+    if normalized in {
+        "our workspace", "my workspace", "this workspace", "the workspace",
+        "current workspace", "company", "our company", "the company",
+        "company workspace", "the company workspace",
+    }:
+        return {"_id": {"$in": _id_variants([workspace_id])}} if workspace_id else None
+    name_filter = {"$and": [
+        {"$or": [{field: {"$regex": re.escape(token), "$options": "i"}}
+                 for field in ("name", "title")]}
+        for token in tokens
+    ]}
+    return _and_merge(name_filter, {"_id": {"$in": _id_variants([workspace_id])}}) if workspace_id else name_filter
+
+
+def _workspace_employee_filter(user_ids, active_only: bool):
+    user_filter = {"_id": {"$in": user_ids}}
+    if not active_only:
+        return user_filter
+    return _and_merge(user_filter, {"$or": [
+        {"status": {"$exists": False}},
+        {"status": None},
+        {"status": {"$regex": "^active$", "$options": "i"}},
+    ]})
+
+
 def _workspace_employee_list_answer(question: str, is_admin: bool, workspace_id: str = None):
-    """List every user linked directly or through membership to a named workspace."""
+    """List users linked directly or through active membership to the selected workspace."""
     if not is_admin:
         return None
     match = _WORKSPACE_EMPLOYEE_LIST_PATTERN.search((question or "").strip())
     if not match:
         return None
     workspace_name = match.group(1).strip(" .,'\"!?-")
-    tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
-    if not tokens:
+    name_filter = _workspace_question_filter(workspace_name, workspace_id=workspace_id)
+    if not name_filter:
         return None
     db = mongo_service.traced_db()
-    name_filter = {"$and": [{"$or": [{field: {"$regex": re.escape(token), "$options": "i"}}
-                                          for field in ("name", "title")]} for token in tokens]}
-    if workspace_id:
-        name_filter = _and_merge(name_filter, {"_id": {"$in": _id_variants([str(workspace_id)])}})
     workspaces = list(db["workspaces"].find(name_filter).limit(10))
     if len(workspaces) != 1:
         return None
     workspace = workspaces[0]
     ws_id = str(workspace["_id"])
     ids = _user_ids_in_workspace(db, _id_variants([ws_id]))
-    docs = list(db["users"].find({"_id": {"$in": ids}}).sort("name", 1)) if ids else []
+    active_only = bool(re.search(r"\bactive\b", question, re.IGNORECASE))
+    user_filter = _workspace_employee_filter(ids, active_only)
+    docs = list(db["users"].find(user_filter).sort("name", 1)) if ids else []
     names = []
     for doc in docs:
         converted = document_converter.convert_document("users", doc)
@@ -1112,20 +1291,11 @@ def _workspace_employee_count_answer(question: str, is_admin: bool, workspace_id
         return None
 
     workspace_name = match.group(1).strip(" .,'\"!?-")
-    tokens = re.findall(r"[A-Za-z0-9]+", workspace_name)
-    if not tokens:
+    name_filter = _workspace_question_filter(workspace_name, workspace_id=workspace_id)
+    if not name_filter:
         return None
 
     db = mongo_service.traced_db()
-    name_filter = {"$and": [
-        {"$or": [
-            {field: {"$regex": re.escape(token), "$options": "i"}}
-            for field in ("name", "title")
-        ]}
-        for token in tokens
-    ]}
-    if workspace_id:
-        name_filter = _and_merge(name_filter, {"_id": {"$in": _id_variants([str(workspace_id)])}})
     workspaces = list(db["workspaces"].find(name_filter).limit(10))
     if not workspaces:
         return ExactResult(
@@ -1145,7 +1315,9 @@ def _workspace_employee_count_answer(question: str, is_admin: bool, workspace_id
     workspace = workspaces[0]
     workspace_id = str(workspace["_id"])
     user_ids = _user_ids_in_workspace(db, _id_variants([workspace_id]))
-    total = _count(db["users"], {"_id": {"$in": user_ids}}) if user_ids else 0
+    active_only = bool(re.search(r"\bactive\b", question, re.IGNORECASE))
+    user_filter = _workspace_employee_filter(user_ids, active_only)
+    total = _count(db["users"], user_filter) if user_ids else 0
     resolved_name = workspace.get("name") or workspace.get("title") or workspace_name
     return ExactResult(
         collection="users", total=total, records=[],
@@ -1524,9 +1696,14 @@ _NAME_STOPS = {"what", "which", "who", "whom", "whose", "where", "how", "many", 
                "stuff", "status", "of", "for", "by", "assigned", "him", "her", "them",
                "time", "times", "logged", "log", "logs", "hour", "hours", "timesheet", "timesheets",
                "least", "most", "less", "more", "fewer", "fewest", "highest", "lowest",
-               "total", "totals", "count", "counts", "number", "numbers", "sum", "sums",
-               "amount", "amounts", "balance", "balances", "summary", "details", "detail",
-               "on", "in", "at", "to", "from", "with", "about", "into", "through", "during", "a", "an", "whether", "if"}
+                "total", "totals", "count", "counts", "number", "numbers", "sum", "sums",
+                "amount", "amounts", "balance", "balances", "summary", "details", "detail",
+                "get", "fetch", "retrieve", "display", "provide", "generate", "identify", "find",
+                "belonging", "allocated", "owned", "owning", "handling", "responsible",
+                "report", "reports", "across", "assignments", "assignment", "records", "record",
+                "been", "be", "being", "do", "does", "did", "can", "could", "please", "you", "will", "would",
+                "assign", "given",
+                "on", "in", "at", "to", "from", "with", "about", "into", "through", "during", "a", "an", "whether", "if"}
 
 
 def _employee_name_from_question(question: str):
@@ -1534,11 +1711,16 @@ def _employee_name_from_question(question: str):
     _STATUS_WORDS = r"(?:(?:completed?|done|finished|pending|open|active|current|all|to[- ]?do|in[- ]progress|in[- ]review|review|un[\s-]?completed?|incomplete|unfinished|not\s+(?:yet\s+)?(?:completed?|done|finished))\s+)*"
     patterns = (
         rf"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){{0,3}})['']s\s+{_STATUS_WORDS}(?=(?:tasks?|projects?|work|stuff|status|assignments?|deliverables?)\b)",
-        r"\b(?:what(?:\s+(?:did|has|have|does))?|show|list|find|check|tell\s+me)\s+([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2}?)(?=\s+(?:do|did|has|have|finish(?:ed)?|complete(?:d)?|tasks?|projects?|work|stuff|assignments?|deliverables?)\b)",
+        r"\b(?:what(?:\s+(?:did|has|have|does))?|show|list|find|check|tell\s+me|fetch|retrieve|display|get|provide|generate|identify)\s+([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2}?)(?=\s+(?:do|did|has|have|finish(?:ed)?|complete(?:d)?|tasks?|projects?|work|stuff|assignments?|deliverables?)\b)",
         r"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?=(?:worked|works|working|completed?|finished|assigned|did|has|have)\b)",
+        r"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:is|are|was|were)\s+(?:handling|working|responsible|assigned|allocated)\b",
+        r"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:is|are|was|were)\s+(?:either\s+)?(?:the\s+)?(?:primary\s+or\s+(?:the\s+)?secondary\s+)?(?:an?\s+)?(?:assignee|responsible)\b",
+        r"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:is\s+)?(?:listed|mentioned|shown)\s+as\s+(?:an?\s+)?(?:assignee|responsible)\b",
+        r"\b(?:mention|mentions|mentioned)\s+([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2}?)\s+as\s+(?:an?\s+)?(?:assignee|responsible)\b",
         rf"\b([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){{0,3}})\s+{_STATUS_WORDS}(?=(?:tasks?|projects?|work|stuff|status|assignments?|deliverables?)\b)",
-        r"\b(?:assigned\s+to|for|of|by)\s+([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,3}?)(?=\s+(?:(?:are|is|has|have|did|does|do)\s+)?(?:tasks?|projects?|work|stuff|status|assignments?|deliverables?|completed?|done|finished|pending|in[- ]progress)\b|['']s\b|[?.!,]|$)",
+        r"\b(?:assign(?:ed)?\s+to|belonging\s+to|allocated\s+(?:to|under)|associated\s+with|given\s+to|under|for|of|by)\s+([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,3}?)(?=\s+(?:(?:are|is|has|have|did|does|do)\s+)?(?:tasks?|projects?|work|stuff|status|assignments?|deliverables?|completed?|done|finished|pending|in[- ]progress|name|and)\b|['']s\b|\s*[?.!,]|\s*$)",
     )
+    first_unresolved = None
     for pattern in patterns:
         for match in re.finditer(pattern, question, re.IGNORECASE):
             candidate = re.sub(r"['']s$", "", match.group(1), flags=re.IGNORECASE)
@@ -1546,6 +1728,8 @@ def _employee_name_from_question(question: str):
             clean_words = []
             for w in words:
                 if w.lower() in {"in", "on", "at", "under", "for", "from", "task", "tasks", "project", "projects", "board", "boards"}:
+                    if not clean_words:
+                        continue  # leading junk word ("tasks Aisha Khan has"): skip, don't abandon match
                     break
                 clean_words.append(w)
             words = clean_words
@@ -1554,8 +1738,19 @@ def _employee_name_from_question(question: str):
             while words and words[-1].lower() in _NAME_STOPS:
                 words.pop()
             if words:
-                return " ".join(words[:4]).strip(" .'-")
-    return None
+                words[-1] = re.sub(r"['']s$", "", words[-1], flags=re.IGNORECASE)
+                candidate_name = " ".join(words[:4]).strip(" .'-")
+                if first_unresolved is None:
+                    first_unresolved = candidate_name
+                # Prefer the first candidate that resolves to a real user;
+                # unresolved guesses ("been", "Can you identify Aisha Khan")
+                # must not block later, correct patterns.
+                try:
+                    if _ids_by_name("users", candidate_name):
+                        return candidate_name
+                except Exception:
+                    return candidate_name
+    return first_unresolved
 
 
 def _target_project_from_question(question: str, person_name: str = None):
@@ -1587,6 +1782,8 @@ def _target_project_from_question(question: str, person_name: str = None):
             continue
         if person_name and _norm(candidate) == _norm(person_name):
             continue
+        if person_name and _norm(person_name) in _norm(candidate):
+            continue  # artifact like "report for <person>": a name, not a project
         return candidate
     return None
 
@@ -1602,6 +1799,8 @@ def _id_variants(values):
                 variants.extend((text, ObjectId(text)))
             except Exception:
                 pass
+        if text.lstrip("-").isdigit():
+            variants.append(int(text))
     return list(dict.fromkeys(variants))
 
 
@@ -1631,14 +1830,30 @@ def _ids_in_workspace(db, name: str, ws_variants: list, workspace_id) -> list:
 
 
 def _user_ids_in_workspace(db, ws_variants: list) -> list:
-    ids = [doc["_id"] for doc in db["users"].find(_direct_ws_condition(ws_variants), {"_id": 1})]
+    direct_ids = [doc["_id"] for doc in db["users"].find(_direct_ws_condition(ws_variants), {"_id": 1})]
+    membership_states = {}
     for coll in ("workspacememberships", "memberships"):
-        for doc in db[coll].find(_direct_ws_condition(ws_variants), {"user": 1, "userId": 1, "memberId": 1}):
+        for doc in db[coll].find(
+            _direct_ws_condition(ws_variants),
+            {"user": 1, "userId": 1, "memberId": 1, "status": 1},
+        ):
+            active = (
+                doc.get("status") is None
+                or str(doc["status"]).strip().casefold() == "active"
+            )
             for field in _WS_USER_FIELDS:
                 value = doc.get(field)
                 if value is None:
                     continue
-                ids.extend(_id_variants([value]))
+                key = str(value)
+                membership_states[key] = membership_states.get(key, False) or active
+    ids = [
+        user_id for user_id in direct_ids
+        if str(user_id) not in membership_states or membership_states[str(user_id)]
+    ]
+    for user_id, active in membership_states.items():
+        if active:
+            ids.extend(_id_variants([user_id]))
     return list(dict.fromkeys(ids))
 
 
@@ -1656,6 +1871,18 @@ def _workspace_filter(name: str, workspace_id, db=None):
     if name == "users":
         user_ids = _user_ids_in_workspace(db, ws_variants)
         return {"_id": {"$in": user_ids}} if user_ids else {"_id": None}
+    if name == "leaveaccrualbuckets":
+        user_ids = _user_ids_in_workspace(db, ws_variants)
+        if not user_ids:
+            return _direct_ws_condition(ws_variants)
+        unscoped_bucket = {"$and": [{field: None} for field in _WS_DIRECT_FIELDS]}
+        return {"$or": [
+            _direct_ws_condition(ws_variants),
+            {"$and": [
+                {"user": {"$in": _id_variants(user_ids)}},
+                unscoped_bucket,
+            ]},
+        ]}
     if name == "tasks":
         project_ids = _ids_in_workspace(db, "projects", ws_variants, workspace_id)
         return {"projectId": {"$in": project_ids}} if project_ids else {"_id": None}
@@ -1778,7 +2005,8 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
     ws_users = _workspace_filter("users", workspace_id, db)
     include_logged_time = wants_logged_time(question)
     started = time.perf_counter()
-    count_only = bool(re.search(r"\bhow\s+many\b|\bcount\b|\btotal\b", question, re.IGNORECASE))
+    count_only = bool(re.search(r"\bhow\s+many\b|\bcount\b|\btotal\b", question, re.IGNORECASE)
+                      and not re.search(r"\b(?:and|plus)\s+(?:list|show|display|enumerate)\b", question, re.IGNORECASE))
     completed_only = bool(
         (_TASK_INTENT.search(question) or _PROJECT_INTENT.search(question))
         and re.search(r"\b(?:completed?|done|finished)\b", question, re.IGNORECASE)
@@ -1786,14 +2014,21 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
     )
     open_only = bool(re.search(r"\b(?:not\s+(?:completed?|done|finished)|incomplete|un[\s-]?completed?|un[\s-]?complete|unfinished|pending|open|active|to[- ]?do|in[- ]progress|in[- ]review|review)\b",
                                question, re.IGNORECASE))
+    # Both sides requested ("completed and pending tasks"): no status filter.
+    if (re.search(r"\b(?:completed?|done|finished)\b", question, re.IGNORECASE)
+            and re.search(r"\b(?:pending|open)\b", question, re.IGNORECASE)
+            and not re.search(r"\b(?:not|never)\s+(?:completed?|done|finished)\b", question, re.IGNORECASE)):
+        completed_only = False
+        open_only = False
     target_project = _target_project_from_question(question, person_name) or _target_project_from_question(scoped_question, person_name)
     if target_project:
         target_board_ids = _ids_by_name("boards", target_project)
-        matching_boards = list(db["boards"].find({"_id": {"$in": _id_variants(target_board_ids)}})) if target_board_ids else []
+        matching_boards = list(db["boards"].find(
+            _and_merge({"_id": {"$in": _id_variants(target_board_ids)}}, ws_boards))) if target_board_ids else []
         board_title = matching_boards[0].get("name") if matching_boards else target_project
 
         is_member = any(any(uid in (b.get("members") or []) for uid in ids) for b in matching_boards)
-        b_var = _id_variants(target_board_ids)
+        b_var = _id_variants([b.get("_id") for b in matching_boards])
         card_filter = {"board": {"$in": b_var}, "assignees": {"$in": ids}} if b_var else {"_id": {"$in": []}}
         cards = list(db["cards"].find(card_filter, {"title": 1, "status": 1, "isArchived": 1, "board": 1, "loggedTime": 1}))
         if not cards and b_var:
@@ -1904,11 +2139,11 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
         if "cards" in existing:
             assigned_board_ids = _id_variants([
                 card.get("board") for card in db["cards"].find(
-                    {"assignees": {"$in": ids}, "board": {"$exists": True}}, {"board": 1}
+                    _and_merge(ws_cards, {"assignees": {"$in": ids}, "board": {"$exists": True}}), {"board": 1}
                 ) if card.get("board") is not None
             ])
         base_clause = {"$or": [member_clause, {"_id": {"$in": assigned_board_ids}}]} if assigned_board_ids else member_clause
-        board_filter = base_clause
+        board_filter = _and_merge(base_clause, ws_boards) or base_clause
         if completed_only:
             board_filter["status"] = {"$in": [re.compile(r"^(done|completed?|finished|closed)$", re.IGNORECASE)]}
         elif open_only:
@@ -1927,7 +2162,7 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
             records.append({"document_id": conv.primary_id, "name": doc.get("name") or conv.display_name,
                             "text": "; ".join(body)})
     elif "cards" in existing:
-        card_filter = {"assignees": {"$in": ids}}
+        card_filter = _and_merge(ws_cards, {"assignees": {"$in": ids}}) or {"assignees": {"$in": ids}}
         if completed_only:
             card_filter["status"] = {"$in": [re.compile(r"^(done|completed?|finished|closed)$", re.IGNORECASE)]}
         elif open_only:
@@ -1963,7 +2198,7 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
     if not is_project_query and total == 0:
         fallback = _fallback_assigned_work(
             db, existing, ids, person_name, completed_only, open_only, count_only, personal,
-            include_logged_time=include_logged_time,
+            include_logged_time=include_logged_time, workspace_id=workspace_id,
         )
         if fallback is not None:
             collection_name, total, records, fallback_docs = fallback
@@ -2066,6 +2301,28 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
         direct_answer = "\n".join(lines).strip()
     elif records:
         lines = [f"{display_person}'s {work_adj} {noun} ({total} total):", ""]
+        if not docs:
+            # Legacy fallback (tasks/subtasks) populated records but left docs
+            # empty for non-personal queries: list the records themselves so
+            # the direct answer is not a header with no items.
+            for rec in records:
+                title = rec.get("name") or "Untitled task"
+                status_m = re.search(r"Status:\s*([^;]+)", rec.get("text") or "", re.IGNORECASE)
+                project_m = re.search(r"Project:\s*([^;]+)", rec.get("text") or "", re.IGNORECASE)
+                st_str = f" [{status_m.group(1).strip()}]" if status_m else ""
+                pr_str = f" (Project: {project_m.group(1).strip()})" if project_m else ""
+                lines.append(f"- **{title}**{st_str}{pr_str}")
+            direct_answer = "\n".join(lines).strip()
+            result = ExactResult(
+                collection=collection_name, total=total, records=records,
+                conditions=f"user = {person_name}" + ("; completed work" if completed_only else "; open work" if open_only else ""),
+                complete=total <= len(records), source="employee-id",
+                operation="count" if count_only else "list",
+                notes=[f"Resolved {person_name} to a user ID and looked up linked {collection_name} records."],
+                timings={"db": round((time.perf_counter() - started) * 1000)}, direct_answer=direct_answer,
+            )
+            result.context = _context(result)
+            return result
         for doc in docs:
             if collection_name == "boards":
                 title = doc.get("name") or doc.get("title") or "Untitled project"
@@ -2094,7 +2351,7 @@ def _employee_work_status(question: str, history: list = None, current_user_id: 
 
 
 _LOGGED_TIME_PATTERN = re.compile(
-    r"\b(?:how\s+many\s+hrs|logged[\s_-]*time|time[\s_-]*logged|timesheets?|time[\s_-]*(?:logs?|entries|tracking|tracked|spent)|"
+    r"\b(?:how\s+many\s+hrs|logged[\s_-]*time|logs?[\s_-]*time|time[\s_-]*logged|timesheets?|time[\s_-]*(?:logs?|entries|tracking|tracked|spent)|"
     r"work[\s_-]*logs?|hours?[\s_-]*(?:logged|worked|tracked|spent|billable)|"
     r"(?:logged|worked|tracked|spent)[\s_-]*(?:hours?|hrs)|billed[\s_-]*time|billable[\s_-]*hours|"
     r"(?:time[\s_-]*log|time[\s_-]*logs|time[\s_-]*entry|time[\s_-]*entries)|"
@@ -2103,7 +2360,7 @@ _LOGGED_TIME_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _LEAVE_TIME_PATTERN = re.compile(
-    r"\b(?:leave|leaves|vacation|time[\s_-]*off|holiday|holidays|accrual|accrued|credit|credited|allowance|policy)\b",
+    r"\b(?:leave|leaves|vacation|time[\s_-]*off|accrual|accrued|credit|credited|allowance|policy)\b",
     re.IGNORECASE,
 )
 _LOGGED_TIME_GENERIC = {
@@ -2189,6 +2446,31 @@ _LEAVE_HISTORY_PATTERN = re.compile(
 )
 
 _LEAVE_REQUEST_INTENT = re.compile(r"\b(?:leave|leaves|vacation|time\s+off)\b", re.IGNORECASE)
+_LEAVE_BALANCE_PATTERN = re.compile(
+    r"\b(?:balance|balances|remaining|quota|quotas|left|accruals?|credits?)\b"
+    r"|\bhow\s+many\b[^.?!]*\bleaves?\b[^.?!]*\b(?:can|could)\s+(?:i|we|you)\s+take\b"
+    r"|\bhow\s+many\b[^.?!]*\bpaid\s+leaves?\b[^.?!]*\b(?:can|could)\b"
+    r"|\b(?:can|could)\s+(?:i|we)\s+take\b[^.?!]*\bleaves?\b",
+    re.IGNORECASE,
+)
+
+
+def _is_usable_leave_question(text: str) -> bool:
+    """'How many paid leaves can I take (this month)?' — a balance question,
+    not a taken-leave history question."""
+    lowered = " ".join((text or "").lower().split())
+    return bool(
+        re.search(r"\bhow\s+many\b[^.?!]*\bpaid\s+leaves?\b[^.?!]*\b(?:can|could)\b", lowered)
+        or re.search(r"\bhow\s+many\b[^.?!]*\bleaves?\b[^.?!]*\b(?:can|could)\s+(?:i|we|you)\s+take\b", lowered)
+        or re.search(r"\b(?:can|could)\s+(?:i|we)\s+take\b[^.?!]*\bleaves?\b", lowered)
+    )
+
+
+def is_leave_balance_question(question: str) -> bool:
+    text = " ".join((question or "").split())
+    return bool(_LEAVE_REQUEST_INTENT.search(text) and _LEAVE_BALANCE_PATTERN.search(text))
+
+
 _LEAVE_REQUEST_EXCLUSIONS = re.compile(
     r"\b(?:logged\s*time|time\s*logged|timesheets?|hours?\s+(?:logged|worked|tracked|spent)|"
     r"leave\s+types?|types?\s+of\s+leaves?|policy|policies|accrual|accrued|credit|credits?|"
@@ -2210,7 +2492,17 @@ _LEAVE_NAME_STOPS = _NAME_STOPS | {
     "status", "history", "records", "record", "list", "show", "all", "every",
     "approved", "pending", "rejected", "cancelled", "canceled",
     "month", "year", "week", "today", "yesterday",
+    "workspace", "workspaces", "current", "whole", "entire", "across", "active",
 } | set(_MONTH_MAP)
+
+# Phrases that scope a question to the caller's active workspace rather than a named person.
+# Examples: "leave requests in this workspace", "our workspace leaves", "workspace-wide tasks".
+_WORKSPACE_SCOPE_PATTERN = re.compile(
+    r"\b(?:this|my|our|the|current|same|entire|whole)\s+workspace\b"
+    r"|\bworkspace[\s-]wide\b"
+    r"|\b(?:in|across|within|for)\s+(?:the\s+|this\s+|my\s+|our\s+|current\s+|whole\s+|entire\s+)?(?:active\s+)?workspace\b",
+    re.IGNORECASE,
+)
 
 _THIS_PERIOD_PATTERN = re.compile(r"\bthis\s+(week|month|year|quarter|semester|half[\s-]?year|halfyear)\b", re.IGNORECASE)
 _BARE_YEAR_PATTERN = re.compile(r"\b(\d{4})\b", re.IGNORECASE)
@@ -2243,8 +2535,9 @@ def _workspace_now(workspace_id=None, db=None):
                     now = timezone.localtime(now)
             else:
                 now = timezone.localtime(now)
-        except Exception:
-            logger.warning("Could not load workspace timezone; using Django timezone", exc_info=True)
+        except Exception as exc:
+            retrieval_logger.log_diagnostic(logger, logging.WARNING, "timezone_fallback", "workspace",
+                                            "workspace_timezone_unavailable", exc)
             now = timezone.localtime(now)
     else:
         now = timezone.localtime(now)
@@ -2509,6 +2802,8 @@ def is_logged_time_question(question: str) -> bool:
         return False
     if _LOGGED_TIME_PATTERN.search(text):
         return True
+    if re.search(r"\blogged\s+(?:the\s+)?(?:least|lowest|minimum|min|most|highest|maximum|max)\s+time\b", text, re.IGNORECASE):
+        return True
     if re.search(r"\b(?:how\s+(?:much|many)\s+time|time\s+.*?\b(?:spend|spent|worked|working|logged)|(?:spend|spent)\s+.*?\btime|how\s+long\s+(?:did\s+)?\w+\s+(?:work|spend))\b", text, re.IGNORECASE):
         return True
     if _extract_date_from_question(text) and re.search(r"\b(?:work|worked|working|project|projects|task|tasks|logged|hours?)\b", text, re.IGNORECASE):
@@ -2540,7 +2835,7 @@ _SUPERLATIVE_REGEX = (
 )
 
 _LOGGED_TIME_REGEX = (
-    r"(?:logged[\s_-]*time|loggedtime|time[\s_-]*logged|hours|ghante|ghanta|"
+    r"(?:logged[\s_-]*time|loggedtime|logs?[\s_-]*time|time[\s_-]*logged|hours|ghante|ghanta|"
     r"timesheets?|work[\s_-]*logs?|time[\s_-]*(?:logs?|entries|entry))"
 )
 
@@ -2576,6 +2871,13 @@ def _clean_person(raw: str) -> str | None:
 
 
 def _logged_time_person_candidate(question: str):
+    question = re.sub(
+        r"\s+(?:for\s+)?(?:(?:this|last|previous|prior|current)\s+(?:day|week|month|quarter|year)|"
+        r"past\s+\d+\s+(?:days?|weeks?|months?|years?))\s*[?.!,]*$",
+        "",
+        question,
+        flags=re.IGNORECASE,
+    )
     patterns = (
         r"\b(?:how\s+(?:much|many)\s+time|time|hours?|hrs?)\s+(?:did\s+)?(?!sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\s+(?:spend|spent|worked|working|log|logged)\b",
         r"\b(?:spend|spent|worked|working|logged)\s+(?:by\s+)?(?!time\b|hours?\b|minutes?\b|days?\b|sabse\b|sase\b)([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})\b",
@@ -2621,7 +2923,7 @@ def _logged_time_person_candidate(question: str):
 
 def _logged_time_project_candidate(question: str, person_name: str = None):
     patterns = (
-        r"\b(?:in|on|across)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?(.+?)(?=\s+(?:from|between|by|of|for|with|during|me|mein)\b|[?.!,]|$)",
+        r"\b(?:in|on|across)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?(.+?)(?=\s+(?:(?:from|between|by|of|for|with|during|me|mein)\b|(?:this|last|previous|prior|current)\s+(?:day|week|month|quarter|year)\b|past\s+\d+\s+(?:days?|weeks?|months?|years?)\b)|[?.!,]|$)",
         r"\bfor\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?(.+?)(?=\s+(?:from|between|by|of|with|during|me|mein)\b|[?.!,]|$)",
         r"\b(?:logged[\s_-]*time|time[\s_-]*logged|time|hours|ghante|logs?|entries)\s+(?:in\s+|pe\s+|par\s+)?(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?(.+?)\s*(?:project|board|task|card)?\s+(?:me|mein)\b",
         r"^\s*(?:in\s+)?(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?(.+?)\s*(?:project|board|task|card)?\s+(?:me|mein)\b",
@@ -2649,6 +2951,11 @@ def _logged_time_project_candidate(question: str, person_name: str = None):
                 return matched_b.get("name") or candidate
         except Exception:
             pass
+        if (
+            _norm(candidate) == "office"
+            and not re.search(r"\b(?:project|board|task|card)\s+(?:the\s+)?office\b", question, re.IGNORECASE)
+        ):
+            continue
         if person_name:
             candidate = re.sub(rf"^{re.escape(person_name)}\s*(?:ka|ki|ke|ko|se)?\s*", "", candidate, flags=re.IGNORECASE).strip(" .'-")
         words = candidate.split()
@@ -2784,7 +3091,19 @@ def _leave_board_ids(db) -> set:
 
 # ----------------------------------------------------------- Attendance (Module 6)
 _ATTENDANCE_PATTERN = re.compile(
-    r"\b(?:attendance|present|presence|absent|absence|check-?in|punched?\s+in|punch-?in|check-?out|punched?\s+out|punch-?out|late|on\s+time|punctual|punctuality|wfh|work\s+from\s+home|working\s+from\s+home|office\s+hours|work\s+mode)\b",
+    r"\b(?:attend(?:ance|ence)s?|present|presence|absent|absence|check(?:ed)?[-\s]?in|punched?\s+in|punch-?in|check(?:ed)?[-\s]?out|punched?\s+out|punch-?out|late|on\s+time|punctual|punctuality|wfh|work\s+from\s+home|working\s+from\s+home|office\s+hours|work\s+mode"
+    r"|login\s+time|log\s*in\s+time|logged\s*in\s+(?:at|time)|login\s+(?:at|today|yesterday)|in\s+time\s+(?:today|yesterday)|first\s+(?:check[-\s]?in|punch[-\s]?in|login)"
+    r"|when\s+did\s+(?:i|you|he|she|they)\s+(?:login|log\s*in|logged\s*in|check[-\s]?in|punch[-\s]?in|come|came|arrive)"
+    r"|what\s+time\s+did\s+(?:i|you|he|she|they)\s+(?:login|log\s*in|logged\s*in|check[-\s]?in|punch[-\s]?in|come|came|arrive|reach)"
+    r"|came\s+to\s+(?:the\s+)?office)\b",
+    re.IGNORECASE,
+)
+_LOGIN_TIME_PATTERN = re.compile(
+    r"\b(?:login\s+time|log\s*in\s+time|logged\s*in\s+(?:at|time)|login\s+(?:at|today|yesterday)"
+    r"|check[-\s]?in\s+time|punch[-\s]?in\s+time|in\s+time\s+(?:today|yesterday)"
+    r"|first\s+(?:check[-\s]?in|punch[-\s]?in|login)"
+    r"|when\s+did\s+\w+\s+(?:login|log\s*in|logged\s*in|check[-\s]?in|punch[-\s]?in|come|came|arrive|reach)"
+    r"|what\s+time\s+did\s+\w+\s+(?:login|log\s*in|logged\s*in|check[-\s]?in|punch[-\s]?in|come|came|arrive|reach))\b",
     re.IGNORECASE,
 )
 _ATTENDANCE_WORK_HOURS_PATTERN = re.compile(
@@ -2870,9 +3189,543 @@ def _extract_attendance_date(text: str, workspace_id=None) -> str | None:
     if m := re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text):
         return m.group(1)
     dt = _extract_date_from_question(text, anchor=now, workspace_id=workspace_id)
-    if dt:
-        return dt.strftime("%Y-%m-%d")
+    if dt and dt[2] is not None:
+        return date(dt[0] or now.year, dt[1], dt[2]).strftime("%Y-%m-%d")
     return None
+
+
+_PRESENT_STATES = frozenset({"PRESENT", "HALF_PRESENT", "SHORT_PRESENT", "MISSING_CHECKOUT"})
+_TEAM_ATTENDANCE_SUMMARY_RE = re.compile(
+    r"\b(?:absent|absence|not\s+(?:marked\s+)?present|missing|summary|overview|percentage|percent|how\s+many|count|total)\b|%",
+    re.IGNORECASE,
+)
+
+
+def _active_workspace_employees(db, workspace_id: str | None) -> dict[str, dict]:
+    """Return {user_id_str: user_doc} for active, non-deleted employees in the workspace."""
+    ws_variants = _id_variants([workspace_id]) if workspace_id else []
+    active_ids: set = set()
+    inactive_ids: set[str] = set()
+
+    if ws_variants:
+        for coll_name in ("workspacememberships", "memberships"):
+            if coll_name not in db.list_collection_names():
+                continue
+            for m in db[coll_name].find(_direct_ws_condition(ws_variants)):
+                status = m.get("status")
+                uid = m.get("user") or m.get("userId") or m.get("memberId")
+                if uid is None:
+                    continue
+                if status is not None and str(status).strip().casefold() != "active":
+                    inactive_ids.add(str(uid))
+                    continue
+                active_ids.add(uid)
+
+    user_query: dict = {"isActive": {"$ne": False}, "isDeleted": {"$ne": True}, "deletedAt": None}
+    if active_ids:
+        user_query["_id"] = {"$in": _id_variants(list(active_ids))}
+    elif ws_variants:
+        user_query.update(_direct_ws_condition(ws_variants))
+
+    employees: dict[str, dict] = {}
+    for u in db["users"].find(
+        user_query,
+        {"_id": 1, "name": 1, "fullName": 1, "firstName": 1, "lastName": 1, "email": 1, "username": 1},
+    ):
+        uid_str = str(u["_id"])
+        if uid_str not in inactive_ids:
+            employees[uid_str] = u
+    return employees
+
+
+def _team_attendance_summary_answer(
+    text: str,
+    date_key: str,
+    workspace_id: str | None,
+    db,
+    started: float,
+) -> ExactResult:
+    """Compute active, present, and not-marked-present employees from attendancedays + active workspace users."""
+    employees = _active_workspace_employees(db, workspace_id)
+    ws_flt = _workspace_filter("attendancedays", workspace_id, db)
+    day_clauses = [{"workDateKey": date_key}]
+    if ws_flt:
+        day_clauses.append(ws_flt)
+    day_records = list(db["attendancedays"].find(
+        _and_merge(*day_clauses),
+        {"user": 1, "presenceState": 1, "leaveState": 1},
+    ))
+
+    present_ids: set[str] = set()
+    explicit_absent_ids: set[str] = set()
+    for rec in day_records:
+        uid = rec.get("user")
+        if uid is None:
+            continue
+        uid_str = str(uid)
+        if employees and uid_str not in employees:
+            continue
+        state = str(rec.get("presenceState") or "").strip().upper()
+        if state in _PRESENT_STATES:
+            present_ids.add(uid_str)
+        elif state == "ABSENT":
+            explicit_absent_ids.add(uid_str)
+
+    # Check approved leave requests overlapping date_key
+    on_leave_ids: set[str] = set()
+    if "leaverequests" in db.list_collection_names():
+        try:
+            day_start = datetime.strptime(date_key, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            day_end = day_start + timedelta(days=1)
+            leave_clauses = [
+                {"status": "APPROVED"},
+                {"startDate": {"$lt": day_end}, "endDate": {"$gte": day_start}},
+            ]
+            l_ws_flt = _workspace_filter("leaverequests", workspace_id, db)
+            if l_ws_flt:
+                leave_clauses.append(l_ws_flt)
+            for lr in db["leaverequests"].find(_and_merge(*leave_clauses), {"requester": 1}):
+                req = lr.get("requester")
+                if req is not None:
+                    on_leave_ids.add(str(req))
+        except Exception:
+            pass
+
+    total_active = len(employees)
+    total_present = len(present_ids)
+    not_present_ids = [uid for uid in employees if uid not in present_ids]
+    total_not_present = len(not_present_ids)
+    pct = round((total_present / total_active) * 100, 1) if total_active else 0.0
+
+    def _display(uid_str: str) -> str:
+        u = employees.get(uid_str, {})
+        name = (
+            u.get("name")
+            or u.get("fullName")
+            or f"{u.get('firstName', '')} {u.get('lastName', '')}".strip()
+            or u.get("email")
+            or u.get("username")
+            or uid_str
+        )
+        tags = []
+        if uid_str in explicit_absent_ids:
+            tags.append("marked Absent")
+        if uid_str in on_leave_ids:
+            tags.append("on approved leave")
+        return f"{name} ({', '.join(tags)})" if tags else name
+
+    not_present_names = sorted((_display(uid) for uid in not_present_ids), key=str.casefold)
+    present_names = sorted((_display(uid) for uid in present_ids), key=str.casefold)
+
+    lower = text.lower()
+    asks_list = bool(re.search(r"\b(?:who|list|show|names?)\b", lower))
+    asks_absent_or_missing = bool(re.search(r"\b(?:absent|absence|not\s+(?:marked\s+)?present|missing)\b", lower))
+    asks_pct = bool(re.search(r"\b(?:percentage|percent)\b|%", lower))
+    asks_summary = bool(re.search(r"\b(?:summary|overview)\b", lower))
+
+    lines = [f"**Attendance Summary for {date_key}**"]
+    if asks_summary or (not asks_absent_or_missing and not asks_pct):
+        lines.append(f"- **Total Active Employees:** {total_active}")
+        lines.append(f"- **Marked Present:** {total_present} ({pct}%)")
+        lines.append(f"- **Not Marked Present:** {total_not_present}")
+    elif asks_pct:
+        lines.append(f"- **Present:** {total_present} of {total_active} active employees (**{pct}%**)")
+        lines.append(f"- **Not Marked Present:** {total_not_present}")
+    else:
+        lines.append(f"- **Not Marked Present:** {total_not_present} of {total_active} active employees ({total_present} marked Present)")
+
+    if explicit_absent_ids - present_ids:
+        lines.append(f"- **Explicitly Marked Absent:** {len(explicit_absent_ids - present_ids)}")
+    if on_leave_ids - present_ids:
+        lines.append(f"- **On Approved Leave:** {len(on_leave_ids - present_ids)}")
+
+    if (asks_list or asks_absent_or_missing or asks_summary) and not_present_names:
+        lines.append("\n**Employees Not Marked Present:**")
+        lines.extend(f"- {n}" for n in not_present_names[:50])
+        if len(not_present_names) > 50:
+            lines.append(f"- ...and {len(not_present_names) - 50} more")
+    elif asks_list and not asks_absent_or_missing and present_names:
+        lines.append("\n**Employees Marked Present:**")
+        lines.extend(f"- {n}" for n in present_names[:50])
+
+    return ExactResult(
+        collection="attendancedays",
+        total=total_not_present if asks_absent_or_missing else total_present,
+        records=[],
+        conditions=f"workDateKey={date_key}",
+        complete=True,
+        source="attendancedays",
+        operation="aggregate",
+        direct_answer="\n".join(lines),
+        timings={"db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+def _usable_leave_month_lines(text, *, target_ids, current_user_id, workspace_id, db,
+                              existing, bucket_rows, total_balance, format_amount):
+    """Extra lines for 'how many paid leaves can I take this month?'.
+
+    Appended to the bucket-balance answer: amount available in the month,
+    credits expiring at month-end (3-month carry-forward), approved leave
+    already taken, missing attendance days, and remaining working days.
+    """
+    try:
+        anchor_dt = _workspace_now(workspace_id, db=db)
+        anchor = anchor_dt.date()
+        period = _extract_period(
+            text, anchor=datetime(anchor.year, anchor.month, anchor.day),
+            workspace_id=workspace_id)
+        if period and period.get("kind") == "month" and period.get("year") and period.get("month"):
+            year, month = int(period["year"]), int(period["month"])
+        else:
+            year, month = anchor.year, anchor.month
+        month_start = date(year, month, 1)
+        month_end = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        month_label = month_start.strftime("%B %Y")
+        is_current_month = (year, month) == (anchor.year, anchor.month)
+
+        from . import policy_service as _policy
+        hol_year, hol_rows = _policy.parse_holidays()
+        hol_dates = _policy._holiday_dates(hol_rows)
+
+        def is_working(day):
+            return not _policy._is_non_working_day(day, hol_dates, hol_year)
+
+        def bucket_ym(period_value):
+            match = re.match(r"(\d{4})-(\d{1,2})", str(period_value or ""))
+            return (int(match.group(1)), int(match.group(2))) if match else None
+
+        available = 0.0
+        expiring = []
+        for _lt_name, period_value, bal in bucket_rows:
+            if bal <= 0:
+                continue
+            ym = bucket_ym(period_value)
+            if ym and ym > (year, month):
+                continue
+            available += bal
+            if ym:
+                exp_year, exp_month = ym[0] + (ym[1] + 2) // 12, (ym[1] + 2) % 12 + 1
+                exp_last = (date(exp_year, exp_month, 28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+                if (exp_year, exp_month) == (year, month):
+                    expiring.append((bal, exp_last, date(ym[0], ym[1], 1).strftime("%b %Y")))
+
+        lines = [f"\nYou have {format_amount(available)} paid leave day(s) you can take "
+                 f"in {month_label} (subject to approval)."]
+        if expiring:
+            total_exp = sum(amount for amount, _exp, _label in expiring)
+            details = "; ".join(
+                f"{format_amount(amount)} day(s) credited {label} expires {exp:%d %b %Y}"
+                for amount, exp, label in expiring)
+            lines.append(
+                f"- Expiring at the end of {month_label} if unused: "
+                f"{format_amount(total_exp)} day(s) ({details}). Unused paid leave can "
+                "be carried forward for a maximum of 3 months.")
+
+        taken_days: set = set()
+        if target_ids and "leaverequests" in existing:
+            taken_end = min(month_end, anchor) if is_current_month else month_end
+            clauses = [{"requester": {"$in": target_ids}}]
+            ws_flt = _workspace_filter("leaverequests", workspace_id, db)
+            if ws_flt:
+                clauses.append(ws_flt)
+            for doc in db["leaverequests"].find(_and_merge(*clauses),
+                                                {"status": 1, "startDate": 1, "endDate": 1}):
+                status = str(doc.get("status") or "").strip().upper()
+                if not (status.startswith("APPROV") or status == "ACCEPTED"):
+                    continue
+                start_dt = _coerce_entry_dt(doc.get("startDate"))
+                end_dt = _coerce_entry_dt(doc.get("endDate")) or start_dt
+                if not start_dt or not end_dt:
+                    continue
+                cursor = max(start_dt.date(), month_start)
+                last = min(end_dt.date(), taken_end)
+                while cursor <= last:
+                    taken_days.add(cursor)
+                    cursor += timedelta(days=1)
+        if taken_days:
+            taken_labels = ", ".join(d.strftime("%a, %d %b %Y") for d in sorted(taken_days))
+            lines.append(f"- Approved leave already taken in {month_label}: "
+                         f"{len(taken_days)} day(s) — {taken_labels}")
+
+        own_ids = {str(v) for v in _id_variants([current_user_id])} if current_user_id else set()
+        if is_current_month and target_ids and own_ids & {str(v) for v in target_ids}:
+            missing_res = _missing_attendance_answer(
+                "what are my missing attendance days this month?",
+                current_user_id=str(current_user_id), workspace_id=workspace_id, now=anchor_dt)
+            if missing_res is not None and missing_res.total:
+                labels = []
+                for raw_line in missing_res.direct_answer.splitlines():
+                    stripped = raw_line.strip()
+                    if stripped.startswith("- ") and ("marked absent" in stripped
+                                                      or "no attendance record" in stripped):
+                        labels.append(stripped[2:].split(" — ")[0])
+                suffix = f" — {', '.join(labels)}" if labels else ""
+                lines.append(
+                    f"- Missing attendance days this month: {missing_res.total} day(s){suffix} "
+                    "(these still need leave approval or attendance correction).")
+
+        range_start = max(month_start, anchor) if is_current_month else month_start
+        working_remaining = sum(
+            1 for offset in range((month_end - range_start).days + 1)
+            if is_working(range_start + timedelta(days=offset)))
+        if available > working_remaining:
+            lines.append(
+                f"- Working days remaining in {month_label} (including today): "
+                f"{working_remaining}, so at most {working_remaining} of your remaining "
+                "leaves can be taken this month.")
+        else:
+            lines.append(
+                f"- Working days remaining in {month_label} (including today): "
+                f"{working_remaining} — your balance fits within them.")
+        if available >= 6:
+            lines.append(
+                "- You have at least 6 days accumulated: using all 6 consecutive days "
+                "at once is allowed with prior approval from both the Team Leader (TL) "
+                "and the Management Team.")
+        lines.append(
+            "- Approval: up to 3 days needs Team Leader approval; more than 3 "
+            "consecutive days needs both Team Leader and Management approval.")
+        return "\n" + "\n".join(lines)
+    except Exception:
+        logger.warning("usable_leave_lines_failed", exc_info=True)
+        return ""
+
+
+def _missing_attendance_answer(question: str, current_user_id: str = None,
+                               workspace_id: str = None, now=None, **kwargs):
+    """Personal attendance-vs-leave reconciliation for a period.
+
+    Answers questions such as "list all holidays I took this month" or "what
+    are my missing attendance days this month?" by comparing the caller's
+    attendancedays records and approved leave requests day by day, excluding
+    policy non-working days (Sundays, Saturdays except the working 3rd
+    Saturday, and gazetted holidays from the Leave Policy).
+    Returns None when the question is not such a personal reconciliation.
+    """
+    text = " ".join((question or "").split())
+    lowered = text.lower()
+    if not re.search(r"\b(?:my|mine|myself|i|me)\b", lowered):
+        return None
+    # "How many paid leaves can I take this month?" is a balance question;
+    # the leave-balance handler answers it, not the reconciliation below.
+    if _is_usable_leave_question(lowered):
+        return None
+    missing_words = bool(re.search(
+        r"\b(?:missing|absent|absence|unaccounted|unmarked)\b|\bno\s+attendance\b", lowered))
+    taken_words = bool(re.search(
+        r"\b(?:holidays?|leaves?)\b[^.?!]*\b(?:take|took|taken)\b[^.?!]*\b(?:i|me)\b"
+        r"|\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me)\b[^.?!]*\b(?:take|took|taken)\b"
+        r"|\b(?:take|took|taken)\b[^.?!]*\b(?:holidays?|leaves?)\b[^.?!]*\b(?:i|me|my|mine)\b",
+        lowered))
+    if not (missing_words or taken_words):
+        return None
+    if not current_user_id or str(current_user_id).startswith("guest:"):
+        return ExactResult(
+            collection="attendancedays", total=0, records=[],
+            conditions="missing attendance requires sign-in",
+            complete=True, source="auth", operation="aggregate",
+            direct_answer="Please sign in to view your attendance and leave records.",
+            timings={"db": 0},
+        )
+
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    # Another named employee's reconciliation belongs to the attendance
+    # handler's authorization path, not this personal one.
+    candidate = _attendance_person_candidate(text)
+    if candidate:
+        matches = _users_named_in_workspace(candidate, workspace_id, db)
+        own = {str(v) for v in _id_variants([current_user_id])}
+        if matches and not any(str(m.get("_id")) in own for m in matches):
+            return None
+
+    anchor_dt = now or _workspace_now(workspace_id, db=db)
+    anchor = anchor_dt.date() if hasattr(anchor_dt, "date") else anchor_dt
+    period = _extract_period(text, anchor=datetime(anchor.year, anchor.month, anchor.day),
+                             workspace_id=workspace_id)
+    if taken_words and not missing_words and period is None:
+        return None  # plain untimed "did I take leave" list: leave handler owns it
+    if period is None:
+        start = anchor.replace(day=1)
+        following = start.replace(day=28) + timedelta(days=4)
+        end = following.replace(day=1) - timedelta(days=1)
+        period_label = start.strftime("%B %Y")
+    else:
+        start = period["start"].date() if hasattr(period["start"], "date") else period["start"]
+        end = period["end"].date() if hasattr(period["end"], "date") else period["end"]
+        if period.get("kind") == "month":
+            period_label = start.strftime("%B %Y")
+        elif period.get("kind") == "day":
+            period_label = start.strftime("%d %b %Y")
+        else:
+            period_label = f"{start:%d %b %Y} to {end:%d %b %Y}"
+    if end < start:
+        start, end = end, start
+
+    # Policy calendar: gazetted holidays + weekend rule (3rd Saturday works).
+    from . import policy_service as _policy
+    hol_year, hol_rows = _policy.parse_holidays()
+    hol_dates = _policy._holiday_dates(hol_rows)
+    gazetted = {}
+    for row in hol_rows:
+        row_date = _policy._holiday_row_date(row, hol_year)
+        if row_date is not None:
+            gazetted[row_date] = row
+
+    def is_working(day):
+        return not _policy._is_non_working_day(day, hol_dates, hol_year)
+
+    existing = set(db.list_collection_names())
+    present_dates: set = set()
+    absent_dates: set = set()
+    if "attendancedays" in existing:
+        clauses = [
+            {"user": {"$in": _id_variants([current_user_id])}},
+            {"workDateKey": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
+        ]
+        ws_flt = _workspace_filter("attendancedays", workspace_id, db)
+        if ws_flt:
+            clauses.append(ws_flt)
+        for rec in db["attendancedays"].find(_and_merge(*clauses),
+                                             {"workDateKey": 1, "presenceState": 1}):
+            try:
+                rec_date = date.fromisoformat(str(rec.get("workDateKey") or "")[:10])
+            except ValueError:
+                continue
+            state = str(rec.get("presenceState") or "").strip().upper()
+            if state in _PRESENT_STATES:
+                present_dates.add(rec_date)
+            elif state == "ABSENT":
+                absent_dates.add(rec_date)
+
+    approved_leave_dates: set = set()
+    other_leave_dates: set = set()
+    if "leaverequests" in existing:
+        clauses = [{"requester": {"$in": _id_variants([current_user_id])}}]
+        ws_flt = _workspace_filter("leaverequests", workspace_id, db)
+        if ws_flt:
+            clauses.append(ws_flt)
+        for doc in db["leaverequests"].find(_and_merge(*clauses),
+                                            {"status": 1, "startDate": 1, "endDate": 1}):
+            start_dt = _coerce_entry_dt(doc.get("startDate"))
+            end_dt = _coerce_entry_dt(doc.get("endDate")) or start_dt
+            if not start_dt or not end_dt:
+                continue
+            leave_start, leave_end = start_dt.date(), end_dt.date()
+            if leave_end < leave_start:
+                leave_start, leave_end = leave_end, leave_start
+            status = str(doc.get("status") or "").strip().upper()
+            bucket = (approved_leave_dates
+                      if status.startswith("APPROV") or status == "ACCEPTED"
+                      else other_leave_dates)
+            cursor = max(leave_start, start)
+            last = min(leave_end, end)
+            while cursor <= last:
+                bucket.add(cursor)
+                cursor += timedelta(days=1)
+
+    elapsed_end = min(end, anchor)
+    if start > elapsed_end:
+        return ExactResult(
+            collection="attendancedays", total=0, records=[],
+            conditions=f"missing attendance, {period_label}",
+            complete=True, source="attendancedays", operation="aggregate",
+            direct_answer=(f"{period_label} has not started yet "
+                           f"(today is {anchor:%d %b %Y}), so there are no elapsed "
+                           "working days to reconcile."),
+            timings={"db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    def fmt(day):
+        return day.strftime("%a, %d %b %Y")
+
+    def day_list(days):
+        return ", ".join(fmt(d) for d in days) if days else "none"
+
+    present_days, leave_days, missing_days, off_days = [], [], [], []
+    today_pending = None
+    upcoming_gazetted = []
+    cursor = start
+    while cursor <= end:
+        if cursor > elapsed_end:
+            if cursor in gazetted:
+                upcoming_gazetted.append(cursor)
+        elif not is_working(cursor):
+            off_days.append(cursor)
+        elif cursor == anchor and cursor not in present_dates and cursor not in approved_leave_dates:
+            today_pending = cursor
+        elif cursor in present_dates:
+            present_days.append(cursor)
+        elif cursor in approved_leave_dates:
+            leave_days.append(cursor)
+        elif cursor in absent_dates:
+            missing_days.append((cursor, "marked absent, no approved leave"))
+        else:
+            missing_days.append((cursor, "no attendance record and no approved leave"))
+        cursor += timedelta(days=1)
+
+    working_count = len(present_days) + len(leave_days) + len(missing_days)
+    if today_pending is not None:
+        working_count += 1
+
+    lines = [
+        f"**Your attendance & leave — {period_label} "
+        f"({start:%d %b %Y} to {elapsed_end:%d %b %Y})**",
+        "Working days follow the Leave Policy: Sundays and Saturdays (except "
+        "the working 3rd Saturday) are off, plus gazetted holidays.",
+        "",
+        f"- **Working days (up to today):** {working_count}",
+        f"- **Present:** {len(present_days)} day(s) — {day_list(present_days)}",
+        f"- **On approved leave:** {len(leave_days)} day(s) — {day_list(leave_days)}",
+    ]
+    if off_days:
+        off_labels = []
+        for day in off_days:
+            if day in gazetted:
+                row = gazetted[day]
+                kind = row.get("type") or "Full Day"
+                off_labels.append(f"{fmt(day)} ({row['occasion']}, {kind})")
+            elif day.weekday() == 5:
+                off_labels.append(f"{fmt(day)} (Holiday (Saturday))")
+            else:
+                off_labels.append(f"{fmt(day)} (Sunday)")
+        lines.append(f"- **Weekends / gazetted holidays off:** {len(off_days)} day(s) — "
+                     + ", ".join(off_labels))
+    if missing_days:
+        lines.append(f"- **Missing attendance / leave days:** {len(missing_days)}")
+        for day, reason in missing_days:
+            lines.append(f"  - {fmt(day)} — {reason}")
+    else:
+        lines.append(f"- **Missing attendance / leave days:** None — every working day "
+                     f"up to {elapsed_end:%d %b %Y} is accounted for by attendance or "
+                     "approved leave.")
+    if today_pending is not None:
+        lines.append(f"- **Today ({fmt(today_pending)}):** no attendance marked yet — "
+                     "not counted as missing.")
+    other_working = sorted(d for d in other_leave_dates
+                           if start <= d <= elapsed_end and is_working(d)
+                           and d not in present_dates and d not in approved_leave_dates
+                           and d != anchor)
+    if other_working:
+        lines.append(f"- **Leave requests not approved:** {len(other_working)} day(s) — "
+                     f"{day_list(other_working)} (not counted as leave)")
+    if upcoming_gazetted:
+        upcoming_labels = []
+        for day in upcoming_gazetted:
+            row = gazetted[day]
+            kind = row.get("type") or "Full Day"
+            upcoming_labels.append(f"{row['occasion']} — {fmt(day)} ({kind})")
+        lines.append(f"- **Upcoming gazetted holidays in this period:** "
+                     + "; ".join(upcoming_labels))
+
+    return ExactResult(
+        collection="attendancedays", total=len(missing_days), records=[],
+        conditions=f"user=self, {start.isoformat()}..{end.isoformat()}",
+        complete=True, source="attendancedays", operation="aggregate",
+        direct_answer="\n".join(lines),
+        timings={"db": round((time.perf_counter() - started) * 1000)},
+    )
 
 
 def _attendance_answer(question: str, history: list = None, current_user_id: str = None,
@@ -2880,8 +3733,20 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
     """Authoritative daily attendance queries from 'attendancedays'."""
     text = " ".join((question or "").split())
     work_hours_question = is_attendance_work_hours_question(text, history)
+    attendance_rate_question = bool(
+        re.search(r"\b(?:attend(?:ance|ence)s?)\b", text, re.IGNORECASE)
+        and re.search(r"\b(?:least|lowest|fewest|worst|most|highest|best)\b", text, re.IGNORECASE)
+    )
     if not (_ATTENDANCE_PATTERN.search(text) or work_hours_question):
         return None
+    if attendance_rate_question and not is_admin:
+        return ExactResult(
+            collection="attendancedays", total=0, records=[],
+            conditions="unauthorized team attendance-rate report",
+            complete=True, source="auth", operation="aggregate",
+            direct_answer="You are not authorized to view other employees' attendance rates.",
+            timings={"db": 0},
+        )
     # Skip pure task/project queries
     if re.search(r"\b(?:task\s+called|card\s+called|project\s+called|board\s+called)\b", text, re.IGNORECASE):
         return None
@@ -2903,7 +3768,7 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
         text, re.IGNORECASE
     ))
     is_personal = bool(current_user_id and not is_team and (
-        re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b", text, re.IGNORECASE)
+        re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b|\bdid\s+i\b|\bdo\s+i\b", text, re.IGNORECASE)
         or (work_hours_question and (re.search(r"\b(?:i|me)\b", text, re.IGNORECASE)
                                      or _work_hours_history_is_personal(history)))
     ))
@@ -2974,8 +3839,29 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
 
     # If single person and no date specified, default to today if asking "is X present/late"
     if target_person_name and not date_key and not period:
-        if re.search(r"\b(?:is|are)\s+.*?\s+(?:present|absent|late|working)\b", text, re.IGNORECASE):
+        if re.search(r"\b(?:is|are)\s+.*?\s+(?:present|absent|late|working|checked?\s*in|punched?\s*in)\b", text, re.IGNORECASE):
             date_key = _workspace_now(workspace_id, db=db).strftime("%Y-%m-%d")
+
+    # Privacy: team-wide attendance listings are admin-only. Non-admins may
+    # only see their own records (is_personal / target_ids == self, handled
+    # above). This must not depend on summary wording: "who is present
+    # today" matches neither the summary regex below (absent/count/total/
+    # summary/...) nor the single-person privacy check, so without this
+    # guard it fell through to the unscoped aggregate list and returned
+    # every employee's attendance to any non-admin asker.
+    if not is_admin and not is_personal and not target_ids:
+        return ExactResult(
+            collection="attendancedays", total=0, records=[],
+            conditions="unauthorized team attendance list",
+            complete=True, source="auth", operation="list",
+            direct_answer="You are not authorized to view other employees' attendance records. Only admins can view attendance for all employees.",
+            timings={"db": 0},
+        )
+
+    if not target_ids and not is_personal and date_key and _TEAM_ATTENDANCE_SUMMARY_RE.search(text):
+        if not is_admin:
+            return ExactResult(collection='attendancedays', total=0, records=[], conditions='unauthorized team attendance summary', complete=True, source='auth', operation='aggregate', direct_answer='You are not authorized to view team-wide attendance summaries.', timings={'db': 0})
+        return _team_attendance_summary_answer(text, date_key, workspace_id, db, started)
 
     clauses = []
     if target_ids:
@@ -3012,6 +3898,135 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
     final_flt = _and_merge(*clauses)
 
     try:
+        if attendance_rate_question:
+            if not workspace_id:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[],
+                    conditions="attendance-rate report requires an active workspace",
+                    complete=True, source="attendancedays", operation="clarify",
+                    direct_answer="Please select a workspace before requesting an attendance ranking.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            now = _workspace_now(workspace_id, db=db).date()
+            period_start = period["start"].date() if period else date.fromisoformat(date_key)
+            period_end = period["end"].date() if period else period_start
+            period_end = min(period_end, now)
+            period_label = _period_label(period) if period else date_key
+            if period_end < period_start:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[],
+                    conditions=f"attendance rate, {period_label}", complete=True,
+                    source="attendancedays", operation="aggregate",
+                    direct_answer=f"No completed workdays are available for {period_label}.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            expected_workdays = 0
+            day_cursor = period_start
+            while day_cursor <= period_end:
+                if day_cursor.weekday() < 5:
+                    expected_workdays += 1
+                day_cursor += timedelta(days=1)
+            if not expected_workdays:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[],
+                    conditions=f"attendance rate, {period_label}", complete=True,
+                    source="attendancedays", operation="aggregate",
+                    direct_answer=f"No weekdays are available for an attendance rate in {period_label}.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            user_filter = _workspace_filter("users", workspace_id, db)
+            users = list(db["users"].find(
+                user_filter or {"_id": None},
+                {"name": 1, "fullName": 1, "displayName": 1, "firstName": 1, "lastName": 1},
+            ))
+            if not users:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[],
+                    conditions=f"attendance rate, {period_label}", complete=True,
+                    source="attendancedays", operation="aggregate",
+                    direct_answer=f"No employees are recorded in this workspace for {period_label}.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            rate_filter = _and_merge(final_flt, {"workDateKey": {"$lte": period_end.isoformat()}})
+            attendance_docs = list(db["attendancedays"].find(
+                rate_filter, {"user": 1, "workDateKey": 1, "presenceState": 1,
+                              "workedMinutes": 1, "firstCheckInAt": 1},
+            ))
+            if not attendance_docs:
+                return ExactResult(
+                    collection="attendancedays", total=0, records=[],
+                    conditions=f"attendance rate, {period_label}", complete=True,
+                    source="attendancedays", operation="aggregate",
+                    direct_answer=f"No attendance records were found for {period_label}, so an attendance rate cannot be calculated.",
+                    timings={"db": round((time.perf_counter() - started) * 1000)},
+                )
+
+            user_names = {}
+            for user in users:
+                name = (user.get("name") or user.get("fullName") or user.get("displayName")
+                        or " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
+                        or "Employee")
+                user_names[str(user["_id"])] = name
+
+            attended_dates = {}
+            attended_states = {"PRESENT", "HALF_PRESENT", "SHORT_PRESENT", "MISSING_CHECKOUT"}
+            for attendance_doc in attendance_docs:
+                user_id = str(attendance_doc.get("user"))
+                work_date = attendance_doc.get("workDateKey")
+                if user_id not in user_names or not isinstance(work_date, str):
+                    continue
+                try:
+                    attendance_date = date.fromisoformat(work_date)
+                except ValueError:
+                    continue
+                if attendance_date < period_start or attendance_date > period_end or attendance_date.weekday() >= 5:
+                    continue
+                state = str(attendance_doc.get("presenceState") or "").upper().replace("-", "_")
+                attended = state in attended_states or (
+                    not state and (
+                        (_to_number(attendance_doc.get("workedMinutes")) or 0) > 0
+                        or attendance_doc.get("firstCheckInAt") is not None
+                    )
+                )
+                if attended:
+                    attended_dates.setdefault(user_id, set()).add(work_date)
+
+            percentages = {
+                user_id: (len(attended_dates.get(user_id, ())) * 100 / expected_workdays)
+                for user_id in user_names
+            }
+            wants_lowest = bool(re.search(r"\b(?:least|lowest|fewest|worst)\b", text, re.IGNORECASE))
+            target_rate = (min if wants_lowest else max)(percentages.values())
+            winners = sorted(
+                (user_id for user_id, rate in percentages.items() if rate == target_rate),
+                key=lambda user_id: user_names[user_id].casefold(),
+            )
+            label = "lowest" if wants_lowest else "highest"
+            answer = (
+                f"Employees with the {label} attendance rate for {period_label} "
+                f"(weekdays only; company holidays are not excluded):\n"
+                + "\n".join(
+                    f"- {user_names[user_id]}: {percentages[user_id]:.1f}% "
+                    f"({len(attended_dates.get(user_id, ()))} "
+                    f"{'day' if len(attended_dates.get(user_id, ())) == 1 else 'days'} present out of "
+                    f"{expected_workdays} expected workdays)"
+                    for user_id in winners
+                )
+                + "\n\nA day counts as attended when its record is PRESENT, HALF_PRESENT, "
+                "SHORT_PRESENT, or MISSING_CHECKOUT. Missing attendance records are treated "
+                "as not attended, so incomplete records can lower the rate."
+            )
+            return ExactResult(
+                collection="attendancedays", total=len(attendance_docs), records=[],
+                conditions=f"attendance rate, {period_label}", complete=True,
+                source="attendancedays", operation="aggregate", direct_answer=answer,
+                timings={"db": round((time.perf_counter() - started) * 1000)},
+            )
+
         if work_hours_question:
             groups = list(db["attendancedays"].aggregate([
                 {"$match": final_flt},
@@ -3089,6 +4104,14 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
                 details.append(f"Punctuality: {punc}")
             p_name = "You were" if target_person_name.lower() == "your" else f"{target_person_name} was"
             answer = f"On {date_key}, {p_name} marked {pstate}. ({', '.join(details)})"
+            if _LOGIN_TIME_PATTERN.search(text):
+                who = "Your" if target_person_name.lower() == "your" else f"{target_person_name}'s"
+                if doc.get("firstCheckInAt"):
+                    answer = (f"{who} login (first check-in) time on {date_key} was {in_t}. "
+                              + answer)
+                else:
+                    answer = (f"No login (check-in) time is recorded for "
+                              f"{target_person_name} on {date_key} yet. " + answer)
             return ExactResult(
                 collection="attendancedays", total=1, records=[], conditions=f"user={target_person_name}, date={date_key}",
                 complete=True, source="attendancedays", operation="list",
@@ -3153,17 +4176,21 @@ def _attendance_answer(question: str, history: list = None, current_user_id: str
                 extra = f"{ps} ({wm}" + (f", {punc}" if punc else "") + ")"
                 in_t = to_ist_time_str(d.get("firstCheckInAt")) if d.get("firstCheckInAt") else None
                 if in_t and in_t != "Not recorded":
+                    in_t = re.sub(r"\s*IST\b", "", in_t).strip()
                     extra += f", Punch in: {in_t}"
-                lines.append(f"- {un}: {extra}")
+                dk = d.get("workDateKey")
+                date_part = f" ({dk})" if dk else ""
+                lines.append(f"- {un}{date_part}: {extra}")
             answer = f"On {d_label}, the following employees were recorded ({len(docs)} total):\n" + "\n".join(lines)
             return ExactResult(
                 collection="attendancedays", total=len(docs), records=[], conditions=f"status={s_label}, date={d_label}",
                 complete=True, source="attendancedays", operation="list",
                 direct_answer=answer, timings={"db": round((time.perf_counter() - started) * 1000)}
             )
-    except Exception:
-        logger.exception("Attendance query failed")
-        return None
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "query_failed", "attendance",
+                                        "structured_query_failed", exc)
+        raise
 
 
 def _leave_person_candidate(text: str) -> str | None:
@@ -3197,6 +4224,15 @@ def _leave_person_candidate(text: str) -> str | None:
                 return cand
 
     return None
+
+
+def _leave_bucket_amount(bucket: dict, *fields: str) -> float | None:
+    for field in fields:
+        value = bucket.get(field)
+        if value is not None:
+            number = _to_number(value)
+            return float(number) if number is not None else None
+    return 0.0
 
 
 def _leave_requests_answer(question: str, current_user_id: str = None, history: list = None,
@@ -3246,7 +4282,9 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
             timings={"db": round((time.perf_counter() - started) * 1000)},
         )
 
-    is_personal = bool(re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE))
+    workspace_scoped = bool(_WORKSPACE_SCOPE_PATTERN.search(text))
+    is_personal = (not workspace_scoped
+                   and bool(re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE)))
 
     # 1. Person resolution
     target_ids = None
@@ -3261,10 +4299,10 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         target_ids = _id_variants([current_user_id])
         target_person_name = user_name or "Your"
     else:
-        person_candidate = _leave_person_candidate(text)
+        person_candidate = None if workspace_scoped else _leave_person_candidate(text)
         if person_candidate and person_candidate.lower() in _LEAVE_NAME_STOPS:
             person_candidate = None
-        if not person_candidate and history:
+        if not person_candidate and not workspace_scoped and history:
             for turn in reversed(history):
                 if isinstance(turn, dict):
                     prior_q = turn.get("question", "")
@@ -3306,13 +4344,20 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
 
     is_who_on_leave = not target_person_name and bool(re.search(r"\bwho\s+(?:is|was|are|were)\s+on\s+leave\b|\bis\s+.*?\s+on\s+leave\b|\bon\s+leave\b", text, re.IGNORECASE))
 
+    if workspace_scoped and not is_admin and not current_user_id:
+        return ExactResult(
+            collection="leaverequests", total=0, records=[], conditions="unverified account",
+            complete=True, source="auth", operation="list",
+            direct_answer="Please sign in to view leave requests.", timings={"db": 0},
+        )
+
     # If non-admin and no target specified, default to own records (unless asking org-wide who is on leave or superlative)
     if not is_admin and not target_ids and current_user_id and not is_who_on_leave and not is_superlative:
         target_ids = _id_variants([current_user_id])
         target_person_name = user_name or "Your"
 
     # 1b. Check if this is a leave balance / quota query
-    is_balance_query = bool(re.search(r"\b(?:balance|balances|remaining|quota|quotas|left|accruals?|credits?)\b", text, re.IGNORECASE))
+    is_balance_query = bool(_LEAVE_BALANCE_PATTERN.search(text))
     if is_balance_query and "leaveaccrualbuckets" in existing:
         bucket_clauses = []
         if target_ids:
@@ -3320,7 +4365,10 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         balance_period = _extract_period(text, workspace_id=workspace_id)
         balance_year = int(balance_period["year"]) if balance_period and balance_period.get("year") else _workspace_now(
             workspace_id, db=db).year
-        bucket_clauses.append({"year": balance_year})
+        bucket_clauses.append({"$or": [
+            {"year": {"$in": [balance_year, str(balance_year)]}},
+            {"period": {"$regex": rf"^{balance_year}(?:-|$)"}},
+        ]})
         ws_b_flt = _workspace_filter("leaveaccrualbuckets", workspace_id, db)
         if ws_b_flt:
             bucket_clauses.append(ws_b_flt)
@@ -3333,13 +4381,35 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
                 for lt in db["leavetypes"].find({"_id": {"$in": _id_variants(lt_ids)}}, {"name": 1, "key": 1}):
                     ltype_map[str(lt["_id"])] = lt.get("name") or lt.get("key")
             by_type = {}
+            bucket_rows = []
             for b in buckets:
                 lt_id_str = str(b.get("leaveType") or "other")
                 lt_name = ltype_map.get(lt_id_str, "General Leave")
                 if lt_name not in by_type:
                     by_type[lt_name] = {"credited": 0.0, "used": 0.0, "pending": 0.0,
-                                        "expired": 0.0, "balance": 0.0}
-                if b.get("balance") is None:
+                                        "debited": 0.0, "expired": 0.0, "balance": 0.0}
+                credited = _leave_bucket_amount(b, "creditedAmount", "credited")
+                consumed = _leave_bucket_amount(b, "consumedAmount", "used")
+                debited = _leave_bucket_amount(b, "debitedAmount", "debited")
+                reserved = _leave_bucket_amount(b, "reservedAmount", "pending")
+                expired = _leave_bucket_amount(b, "expiredAmount", "expired")
+                has_components = any(
+                    b.get(field) is not None for field in (
+                        "creditedAmount", "credited", "consumedAmount", "used",
+                        "debitedAmount", "debited", "reservedAmount", "pending",
+                        "expiredAmount", "expired",
+                    )
+                )
+                if any(value is None for value in (credited, consumed, debited, reserved, expired)):
+                    return ExactResult(
+                        collection="leaveaccrualbuckets", total=0, records=[],
+                        conditions=f"leave balance for {target_person_name or 'user'}",
+                        complete=True, source="leave-balance", operation="list",
+                        direct_answer="A leave balance record contains an invalid amount, so I can't report an accurate balance.",
+                        timings={"db": round((time.perf_counter() - started) * 1000)},
+                    )
+                balance = _to_number(b.get("balance"))
+                if balance is None and not has_components:
                     return ExactResult(
                         collection="leaveaccrualbuckets", total=0, records=[],
                         conditions=f"leave balance for {target_person_name or 'user'}",
@@ -3347,25 +4417,44 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
                         direct_answer="The leave balance record is missing its documented balance value, so I can't report an accurate balance.",
                         timings={"db": round((time.perf_counter() - started) * 1000)},
                     )
-                cred = float(b.get("credited") or 0)
-                used = float(b.get("used") or 0)
-                pending = float(b.get("pending") or 0)
-                expired = float(b.get("expired") or 0)
-                bal = float(b["balance"])
-                by_type[lt_name]["credited"] += cred
-                by_type[lt_name]["used"] += used
-                by_type[lt_name]["pending"] += pending
+                status = str(b.get("status") or "").strip().casefold()
+                bal = (
+                    float(balance)
+                    if balance is not None
+                    else credited - consumed - debited - reserved - expired
+                )
+                if balance is None and status == "expired":
+                    bal = 0.0
+                by_type[lt_name]["credited"] += credited
+                by_type[lt_name]["used"] += consumed
+                by_type[lt_name]["debited"] += debited
+                by_type[lt_name]["pending"] += reserved
                 by_type[lt_name]["expired"] += expired
                 by_type[lt_name]["balance"] += bal
+                bucket_rows.append((lt_name, b.get("period"), bal))
             lines = []
+            total_balance = 0.0
             for lt_name, stats in by_type.items():
-                bal_str = f"{int(stats['balance'])}" if stats['balance'].is_integer() else f"{stats['balance']:.1f}"
-                cred_str = f"{int(stats['credited'])}" if stats['credited'].is_integer() else f"{stats['credited']:.1f}"
-                used_str = f"{int(stats['used'])}" if stats['used'].is_integer() else f"{stats['used']:.1f}"
-                pending_str = f"{int(stats['pending'])}" if stats['pending'].is_integer() else f"{stats['pending']:.1f}"
-                lines.append(f"- {lt_name}: {bal_str} days remaining ({cred_str} credited, {used_str} used, {pending_str} pending)")
+                format_amount = lambda value: f"{value:.2f}".rstrip("0").rstrip(".") or "0"
+                total_balance += stats["balance"]
+                lines.append(
+                    f"- {lt_name}: {format_amount(stats['balance'])} days remaining "
+                    f"({format_amount(stats['credited'])} credited, {format_amount(stats['used'])} consumed, "
+                    f"{format_amount(stats['debited'])} debited, {format_amount(stats['pending'])} reserved, "
+                    f"{format_amount(stats['expired'])} expired)"
+                )
             p_label = f"{target_person_name}'s" if target_person_name and target_person_name.lower() != "your" else "Your"
-            answer = f"{p_label} leave quota balance for {balance_year}:\n" + "\n".join(lines)
+            answer = (
+                f"{p_label} leave quota balance for {balance_year}:\n"
+                + "\n".join(lines)
+                + f"\nTotal available: {format_amount(total_balance)} days."
+            )
+            if _is_usable_leave_question(text):
+                answer += _usable_leave_month_lines(
+                    text, target_ids=target_ids, current_user_id=current_user_id,
+                    workspace_id=workspace_id, db=db, existing=existing,
+                    bucket_rows=bucket_rows, total_balance=total_balance,
+                    format_amount=format_amount)
             return ExactResult(
                 collection="leaveaccrualbuckets", total=len(buckets), records=[],
                 conditions=f"leave balance for {target_person_name or 'user'} in {balance_year}",
@@ -3448,9 +4537,10 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         total = _count(collection, final_query)
         cursor = collection.find(final_query).sort("startDate", -1)
         docs = list(cursor if is_superlative else cursor.limit(settings.STRUCT_MAX_RECORDS))
-    except Exception:
-        logger.exception("Could not query leaverequests collection")
-        return None
+    except Exception as exc:
+        retrieval_logger.log_diagnostic(logger, logging.ERROR, "query_failed", "leave_records",
+                                        "structured_query_failed", exc)
+        raise
 
     # Resolve requesters and leave types for display
     u_ids = [d.get("requester") for d in docs if d.get("requester")]
@@ -3512,6 +4602,11 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
             employee_word = "employee has" if len(names) == 1 else "employees have"
             direct_answer = (f"{len(names)} {employee_word} no approved leave requests{period_label}: "
                              + ", ".join(names) + ".")
+        elif not wants_least and minimum == 0:
+            direct_answer = (
+                f"No employee has any approved leave days{period_label} "
+                f"(0 day(s) recorded across all {len(user_totals)} active employees)."
+            )
         else:
             noun = "fewest" if wants_least else "most"
             verb = "has" if len(names) == 1 else "have"
@@ -3526,7 +4621,10 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         )
 
     # Format user-facing answer
-    owner_str = f"{target_person_name}'s" if (target_person_name and target_person_name != "Your") else ("Your" if is_personal else "Team")
+    if workspace_scoped and not target_person_name:
+        owner_str = "Workspace"
+    else:
+        owner_str = f"{target_person_name}'s" if (target_person_name and target_person_name != "Your") else ("Your" if is_personal else "Team")
     filter_str = f" ({status_label})" if status_label else ""
     header = f"{owner_str} leave requests{filter_str}{period_label} ({total} total):"
 
@@ -3580,6 +4678,8 @@ def _leave_requests_answer(question: str, current_user_id: str = None, history: 
         direct_ans = "\n".join(lines).strip()
 
     conds = []
+    if workspace_scoped and not target_person_name:
+        conds.append("all leave requests in the active workspace")
     if target_person_name:
         conds.append(f"employee = {target_person_name}")
     if status_label:
@@ -3630,9 +4730,11 @@ def _leave_time_answer(question: str, history: list = None, current_user_id: str
     leave_type = _leave_type_from_question(text)
     # When no specific leave type is named, match any card with "leave" in the title.
     title_pattern = re.compile(re.escape(leave_type), re.IGNORECASE) if leave_type else re.compile(r"leave", re.IGNORECASE)
-    personal = bool(current_user_id and re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE))
-    requested_person = None if personal else (_leave_person_candidate(text)
-                                              or _logged_time_person_candidate(text))
+    workspace_scoped = bool(_WORKSPACE_SCOPE_PATTERN.search(text))
+    personal = (not workspace_scoped
+                and bool(current_user_id and re.search(r"\b(?:my|mine|myself)\b", text, re.IGNORECASE)))
+    requested_person = None if (personal or workspace_scoped) else (_leave_person_candidate(text)
+                                                                    or _logged_time_person_candidate(text))
     target_date = _extract_date_from_question(text, workspace_id=workspace_id)
     # Month/year/week scoping ("who has highest leaves in august month"): like
     # _logged_time_answer, use the period range so month-only questions do not
@@ -4086,19 +5188,40 @@ def _assignee_card_match(db, name: str):
     return (partial[0], partial) if partial else (None, [])
 
 
-def _assignee_board_match(db, name: str):
+def _assignee_board_match(db, name: str, workspace_id=None):
     wanted = _norm(name)
     wanted_tokens = wanted.split()
-    exact, partial = [], []
-    for board in db["boards"].find({}, {"name": 1, "project": 1, "title": 1, "department": 1, "owner": 1, "members": 1}):
-        label = _clean_label(board.get("name") or board.get("project") or board.get("title"), "")
-        label_norm = _norm(label)
-        if not label_norm:
-            continue
-        if label_norm == wanted:
-            exact.append(board)
-        elif wanted_tokens and all(token in label_norm.split() for token in wanted_tokens):
-            partial.append(board)
+    projection = {"name": 1, "project": 1, "title": 1, "department": 1, "departmentId": 1,
+                  "owner": 1, "members": 1, "workspaceId": 1, "workspace": 1}
+
+    def _bucket(boards):
+        exact, partial = [], []
+        for board in boards:
+            label = _clean_label(board.get("name") or board.get("project") or board.get("title"), "")
+            label_norm = _norm(label)
+            if not label_norm:
+                continue
+            if label_norm == wanted:
+                exact.append(board)
+            elif wanted and wanted in label_norm:
+                # _norm removes spaces, so token-list membership can never
+                # match ("flow" vs "flowtask"); substring is the partial test.
+                partial.append(board)
+        return exact, partial
+
+    boards = []
+    if workspace_id:
+        ws_filter = _workspace_filter("boards", workspace_id, db)
+        boards = list(db["boards"].find(ws_filter or {}, projection))
+        exact, partial = _bucket(boards)
+        if not exact and not partial:
+            # Legacy boards carry no workspace linkage at all; only those may
+            # fall back to an unscoped match (fail closed for linked boards).
+            legacy = [b for b in db["boards"].find({}, projection)
+                      if not any(b.get(f) for f in ("workspaceId", "workspace"))]
+            exact, partial = _bucket(legacy)
+    else:
+        exact, partial = _bucket(db["boards"].find({}, projection))
     if exact:
         return exact[0]
     partial.sort(key=lambda board: (len(str(board.get("name") or board.get("project") or "")),
@@ -4110,12 +5233,14 @@ def _extract_team_target(question: str) -> str | None:
     """Extract project or task target from team and assignment queries."""
     clean_q = " ".join((question or "").split()).strip()
     _TEAM_TARGET_PATTERNS = [
+        re.compile(r"\bdepartment\s+does\s+['\"]?([^'\"?.,!]+?)['\"]?\s+belong\b", re.IGNORECASE),
+        re.compile(r"\bwhich\s+(?:team\s+)?department\s+(?:is|does|for|of)\s+(?:the\s+)?(?:project\s+|board\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|team))?\??$", re.IGNORECASE),
         re.compile(r"\bhow\s+large\s+is\s+(?:the\s+)?(?:project\s+|board\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project\s+team|project|board|team))?\??$", re.IGNORECASE),
         re.compile(r"\b(?:working\s+versus\s+assigned|working\s+vs\s+assigned|active\s+vs\s+assigned)\s+(?:in|for|on)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"\b(?:who\s+(?:is|are)\s+(?:currently\s+)?actively\s+contributing\s+to)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"\b(?:working\s+on|assigned\s+to|involved\s+in|responsible\s+for|allocated\s+to|handling|part\s+of|active\s+in|contributing\s+to|participating\s+in|engaged\s+in)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"\b(?:team\s+size\s+(?:of|for)|team\s+members\s+(?:of|in)|assignees\s+(?:of|in)|members\s+(?:of|in|assigned\s+to)|contributors\s+(?:of|in)|participants\s+(?:of|in))\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
-        re.compile(r"\b(?:how\s+many|count|number\s+of|total\s+number\s+of|show\s+(?:the\s+)?total\s+(?:number\s+of)?|tell\s+me\s+(?:the\s+)?(?:current\s+|assigned\s+)?team\s+size\s+(?:of|for))\s*(?:people|team\s+members|employees|users|members|resources|assignees)?\s*(?:are\s+)?(?:currently\s+)?(?:working\s+on|assigned\s+to|involved\s+in|allocated\s+to|participating\s+in|linked\s+to|contributing\s+to|engaged\s+in|in\s+the|in|for)?\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
+        re.compile(r"\b(?:how\s+many|count|number\s+of|total\s+number\s+of|show\s+(?:the\s+)?total\s+(?:number\s+of)?|tell\s+me\s+(?:the\s+)?(?:current\s+|assigned\s+)?team\s+size\s+(?:of|for))\s*(?:people|team\s+members|employees|users|members|resources|assignees)?\s*(?:are\s+)?(?:currently\s+)?(?:working\s+on|assigned\s+to|involved\s+in|allocated\s+to|associated\s+with|participating\s+in|linked\s+to|contributing\s+to|engaged\s+in|in\s+the|in|for)?\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"\b(?:list\s+all|list\s+the|list|show\s+(?:the\s+)?names\s+of|show\s+all|show\s+everyone|show\s+assigned|show\s+members|give\s+me\s+(?:the\s+)?list\s+of|which\s+employees|which\s+users|which\s+members|which\s+assigned\s+members)\s+(?:team\s+members|members|employees|people|users|participants|contributors|assignees)?\s*(?:working\s+on|assigned\s+to|involved\s+in|allocated\s+to|contributing\s+to|of|in)\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"\b(?:anyone|anybody|someone)\s+working\s+on\s+(?:the\s+)?(?:project\s+|board\s+|task\s+|card\s+)?['\"]?([^'\"?.,!]+?)['\"]?(?:\s+(?:project|board|task|card))?(?=[?.!,]|$)", re.IGNORECASE),
         re.compile(r"^(?:list\s+|show\s+)?['\"]?([^'\"?.,!]+?)['\"]?\s+(?:contributors|participants|team\s+size|team\s+members|project\s+team)\s*\??$", re.IGNORECASE),
@@ -4144,7 +5269,7 @@ def _extract_team_target(question: str) -> str | None:
     return None
 
 
-def _resolve_team_target_from_history(history, db):
+def _resolve_team_target_from_history(history, db, workspace_id=None):
     """If the question refers to 'this project' or 'this card', find the referenced item from recent turns."""
     if not history:
         return None, None
@@ -4154,7 +5279,7 @@ def _resolve_team_target_from_history(history, db):
         for text in [turn.get("question", ""), turn.get("answer", "")]:
             if not text:
                 continue
-            b = _assignee_board_match(db, text)
+            b = _assignee_board_match(db, text, workspace_id=workspace_id)
             if b:
                 return b, "project"
             c, _ = _assignee_card_match(db, text)
@@ -4184,7 +5309,8 @@ _TEAM_INTENT_PATTERN = re.compile(
     r"number\s+of\s+project\s+assignees|show\s+everyone\s+contributing|"
     r"show\s+project\s+participants|how\s+many\s+users\s+are\s+involved|"
     r"contributors\b|participants\b|project\s+assignments\b|"
-    r"team\s+members\s+of\b"
+    r"team\s+members\s+of\b|"
+    r"which\s+(?:team\s+)?department\b|department\s+does\b[^.]{0,80}\bbelong\b|belongs?\s+to\s+(?:which|what)\s+department\b"
     r")\b",
     re.IGNORECASE,
 )
@@ -4222,17 +5348,17 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
         if kind == "task":
             card, matches = _assignee_card_match(db, target_str)
             if not card:
-                board = _assignee_board_match(db, target_str)
+                board = _assignee_board_match(db, target_str, workspace_id=workspace_id)
         elif kind == "project":
-            board = _assignee_board_match(db, target_str)
+            board = _assignee_board_match(db, target_str, workspace_id=workspace_id)
             if not board:
                 card, matches = _assignee_card_match(db, target_str)
         else:
-            board = _assignee_board_match(db, target_str)
+            board = _assignee_board_match(db, target_str, workspace_id=workspace_id)
             if not board:
                 card, matches = _assignee_card_match(db, target_str)
     else:
-        obj, h_kind = _resolve_team_target_from_history(history, db)
+        obj, h_kind = _resolve_team_target_from_history(history, db, workspace_id=workspace_id)
         if h_kind == "project":
             board = obj
         elif h_kind == "task":
@@ -4299,8 +5425,11 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
     b_id = board["_id"]
     b_name = _clean_label(board.get("name") or board.get("project"), "Project")
 
-    # 1. Department linkage: board.department -> department -> users
-    dept_id = board.get("department")
+    # 1. Department linkage: board.departmentId (or department/department_id)
+    #    -> departments._id -> departments.members[] (+ managers) -> users,
+    #    plus the reverse users.department lookup. Workspace-checked: a
+    #    department linked to another workspace resolves to nothing.
+    dept_id = board.get("departmentId") or board.get("department") or board.get("department_id")
     dept_name = None
     dept_uids = set()
     if dept_id and "departments" in existing:
@@ -4310,6 +5439,10 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
                 dept = db["departments"].find_one({"_id": ObjectId(str(dept_id))})
             except Exception:
                 pass
+        if dept and workspace_id:
+            dept_ws = dept.get("workspaceId") or dept.get("workspace_id") or dept.get("workspace")
+            if dept_ws and str(dept_ws) not in {str(v) for v in _id_variants([str(workspace_id)])}:
+                dept = None
         if dept:
             dept_name = dept.get("name")
             for m in (dept.get("members") or []):
@@ -4318,7 +5451,10 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
                 if m: dept_uids.add(str(m))
         d_oid = ObjectId(str(dept_id)) if ObjectId.is_valid(str(dept_id)) else dept_id
         if "users" in existing:
-            for u in db["users"].find({"$or": [{"department": d_oid}, {"department": str(dept_id)}, {"department": dept_id}]}, {"_id": 1}):
+            users_filter = _and_merge(
+                {"$or": [{"department": d_oid}, {"department": str(dept_id)}, {"department": dept_id}]},
+                _workspace_filter("users", workspace_id, db))
+            for u in db["users"].find(users_filter or {}, {"_id": 1}):
                 dept_uids.add(str(u["_id"]))
 
     owner_id = str(board["owner"]) if board.get("owner") else None
@@ -4360,9 +5496,19 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
     pending_uids = {uid for uid, c_list in user_assigned_cards.items() if any(st not in {"done", "completed", "closed"} for _, st in c_list)}
 
     q_lower = text.lower()
+    dept_member_names = sorted({u_names[u] for u in dept_uids if u in u_names}, key=str.casefold)
+
+    # Sub-intent: Which department does the project belong to?
+    if re.search(r"\bdepartment\b", q_lower) and re.search(r"\b(?:which|what|belongs?)\b", q_lower):
+        if dept_name:
+            direct_answer = f"Project '{b_name}' belongs to the **{dept_name}** department."
+            if dept_member_names:
+                direct_answer += f"\n\nDepartment members ({len(dept_member_names)}): " + ", ".join(dept_member_names)
+        else:
+            direct_answer = f"No department is recorded for project '{b_name}'."
 
     # Sub-intent: Haven't started / No logged time
-    if re.search(r"\b(?:haven['']t\s+started|havent\s+started|not\s+started|not\s+logged\s+any\s+time|no\s+logged\s+time|without\s+logged\s+time)\b", q_lower):
+    elif re.search(r"\b(?:haven['']t\s+started|havent\s+started|not\s+started|not\s+logged\s+any\s+time|no\s+logged\s+time|without\s+logged\s+time)\b", q_lower):
         names_inactive = [u_names[u] for u in inactive_assigned_uids if u in u_names]
         if not names_inactive:
             direct_answer = f"All assigned members in project '{b_name}' have started working or logged time."
@@ -4441,13 +5587,14 @@ def _project_or_task_team_answer(question: str, history: list = None, workspace_
         lines.append(f"- **Tasks / Cards**: {len(cards)} total.")
         direct_answer = "\n".join(lines)
 
+    resolved_uids = {u for u in all_uids if u in u_names}
     records = [{
         "document_id": str(b_id or ""),
         "name": b_name,
-        "text": f"Project: {b_name}; Department: {dept_name or 'N/A'}; Linked people: {len(all_uids)}; Cards: {len(cards)}"
+        "text": f"Project: {b_name}; Department: {dept_name or 'N/A'}; Linked people: {len(resolved_uids)}; Cards: {len(cards)}"
     }]
     return ExactResult(
-        collection="boards", total=len(all_uids), records=records,
+        collection="boards", total=len(resolved_uids), records=records,
         conditions=f"team members in project '{b_name}'", complete=True, source="planner",
         operation="lookup" if re.search(r"\b(?:who|list|show|give)\b", text, re.IGNORECASE) else "count",
         direct_answer=direct_answer, timings={"db": round((time.perf_counter() - started) * 1000)}
@@ -4868,26 +6015,27 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
         lines = [heading,
                  f"Total: {_format_duration(total_minutes)} across {len(matched)} entries on {cards_used} {task_noun}.",
                  ""]
-    for person, person_projects in groups.items():
-        person_minutes = sum(item["minutes"] for project in person_projects.values()
-                             for entries in project.values() for item in entries)
-        if len(groups) > 1:
-            lines.append(f"{person}  —  {_format_duration(person_minutes)}")
-        for project, project_cards in person_projects.items():
-            lines.append(f"Project: {project}")
-            for (title, status, _doc_id), entries in project_cards.items():
-                suffix = f" [{status}]" if status else ""
-                lines.append(f"- {title}{suffix}")
-                for item in entries:
-                    detail = f"  - {item['date'] + ': ' if item['date'] else ''}{_format_duration(item['minutes'])}"
-                    if item["description"]:
-                        detail += f"  —  {item['description']}"
-                    if item["extras"]:
-                        detail += "; " + "; ".join(item["extras"])
-                    lines.append(detail)
-            lines.append("")
-        if len(groups) > 1:
-            lines.append("")
+    if not team_ranking:
+        for person, person_projects in groups.items():
+            person_minutes = sum(item["minutes"] for project in person_projects.values()
+                                 for entries in project.values() for item in entries)
+            if len(groups) > 1:
+                lines.append(f"{person}  —  {_format_duration(person_minutes)}")
+            for project, project_cards in person_projects.items():
+                lines.append(f"Project: {project}")
+                for (title, status, _doc_id), entries in project_cards.items():
+                    suffix = f" [{status}]" if status else ""
+                    lines.append(f"- {title}{suffix}")
+                    for item in entries:
+                        detail = f"  - {item['date'] + ': ' if item['date'] else ''}{_format_duration(item['minutes'])}"
+                        if item["description"]:
+                            detail += f"  —  {item['description']}"
+                        if item["extras"]:
+                            detail += "; " + "; ".join(item["extras"])
+                        lines.append(detail)
+                lines.append("")
+            if len(groups) > 1:
+                lines.append("")
 
     if team_ranking and len(ranking) > 1 and is_admin:
         word = "highest" if extremum == "most" else "lowest"
@@ -4950,10 +6098,10 @@ def _leave_types_answer(question: str, workspace_id: str = None):
             query = _and_merge(_workspace_filter("leavetypes", workspace_id, db), query)
         try:
             types_list = list(db["leavetypes"].find(query).sort("displayOrder", 1))
-            if not types_list and workspace_id:
-                types_list = list(db["leavetypes"].find().sort("displayOrder", 1))
         except Exception as exc:
-            logger.warning("Querying 'leavetypes' failed: %s", exc)
+            retrieval_logger.log_diagnostic(logger, logging.ERROR, "query_failed", "leave_types",
+                                            "structured_query_failed", exc)
+            raise
 
     records = []
     lines = []
@@ -5378,6 +6526,722 @@ def _project_team_details(result: ExactResult):
                            "People are counted from board members, card assignees, and other linked work.")
 
 
+_SELF_IDENTITY_RE = re.compile(
+    r"\b(?:"
+    r"who\s+am\s+i(?:\s+currently)?(?:\s+(?:logged|signed)\s+in\s+as)?"
+    r"|(?:which|what)\s+(?:user\s+|employee\s+)?account\s+(?:am\s+i\s+(?:using|authenticated\s+as)|is\s+active)"
+    r"|who\s+is\s+(?:currently\s+)?(?:signed|logged)\s+in"
+    r"|who\s+is\s+(?:currently\s+)?accessing\s+(?:the\s+system\s+)?through\s+my\s+session"
+    r"|which\s+user\s+am\s+i\s+(?:authenticated|logged\s+in|signed\s+in)\s+as"
+    r"|what\s+is\s+my\s+(?:logged-in\s+identity|account\s+details?|name|email|role)"
+    r"|what\s+are\s+my\s+account\s+details?"
+    r"|identify\s+my\s+(?:current\s+)?account"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _self_account_identity_answer(question: str, current_user_id: str | None = None,
+                                  workspace_id: str | None = None) -> ExactResult | None:
+    """Answer questions about the currently signed-in user's own account details."""
+    if not _SELF_IDENTITY_RE.search(question or ""):
+        return None
+    if not current_user_id or str(current_user_id).startswith("guest:"):
+        return ExactResult(
+            collection="users", total=0, records=[], conditions="self_identity=guest",
+            complete=True, source="users", operation="lookup",
+            direct_answer="You are currently browsing as an anonymous guest (not signed in to an employee account).",
+            timings={"plan": 0, "db": 0},
+        )
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    user = db["users"].find_one(
+        {"_id": {"$in": _id_variants([current_user_id])}},
+        {"_id": 1, "name": 1, "fullName": 1, "firstName": 1, "lastName": 1, "email": 1, "role": 1, "username": 1},
+    )
+    if not user:
+        return ExactResult(
+            collection="users", total=0, records=[], conditions="self_identity=not_found",
+            complete=True, source="users", operation="lookup",
+            direct_answer=f"You are signed in with user ID `{current_user_id}`, but no matching profile was found.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+    name = (
+        user.get("name")
+        or user.get("fullName")
+        or f"{user.get('firstName', '')} {user.get('lastName', '')}".strip()
+        or user.get("username")
+        or user.get("email")
+        or str(user["_id"])
+    )
+    email = user.get("email")
+    role = user.get("role")
+    lines = ["**Your Account Details**", f"- **Name:** {name}"]
+    if email:
+        lines.append(f"- **Email:** {email}")
+    if role:
+        lines.append(f"- **Role:** {role}")
+    lines.append(f"- **User ID:** `{user['_id']}`")
+    return ExactResult(
+        collection="users", total=1, records=[], conditions=f"user_id={user['_id']}",
+        complete=True, source="users", operation="lookup",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_PROJECT_STATUS_RE = re.compile(
+    r"^\s*(?:(?:show|list|get|find|what\s+are(?:\s+the)?|which\s+(?:are\s+)?(?:the\s+)?)\s+)?"
+    r"(?:all\s+)?(completed|in[- ]progress|on[- ]hold|planning)\s+"
+    r"(?:projects?|boards?)(?:\s+in\s+(?:this|the)\s+workspace)?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _project_status_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Filter boards/projects by explicit status (e.g. completed, in-progress, planning, on-hold)."""
+    m = _PROJECT_STATUS_RE.fullmatch(question or "")
+    if not m:
+        return None
+    raw_status = m.group(1).lower().replace(" ", "-")
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    clauses = [{"status": re.compile(rf"^{re.escape(raw_status)}$", re.IGNORECASE)}]
+    ws_flt = _workspace_filter("boards", workspace_id, db)
+    if ws_flt:
+        clauses.append(ws_flt)
+    docs = list(db["boards"].find(
+        _and_merge(*clauses),
+        {"_id": 1, "name": 1, "title": 1, "status": 1, "description": 1},
+    ).limit(100))
+    if not docs:
+        return ExactResult(
+            collection="boards", total=0, records=[], conditions=f"status={raw_status}",
+            complete=True, source="boards", operation="list",
+            direct_answer=f"No {raw_status} projects were found in this workspace.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+    lines = [f"**{raw_status.title()} Projects ({len(docs)}):**"]
+    for d in docs:
+        name = d.get("name") or d.get("title") or str(d["_id"])
+        lines.append(f"- {name} — {d.get('status', raw_status)}")
+    return ExactResult(
+        collection="boards", total=len(docs), records=[], conditions=f"status={raw_status}",
+        complete=True, source="boards", operation="list",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_PROJECT_LOGGED_TIME_RE = re.compile(
+    r"\b(?:highest|most|maximum|top)\s+(?:(?:number\s+of|total)\s+)?(?:working\s+hours|logged\s+hours|hours|time|logged\s+time|task[- ]working\s+time)\b",
+    re.IGNORECASE,
+)
+_PROJECT_TARGET_RE = re.compile(
+    r"\b(?:on\s+the|on|to|in\s+the|in)\s+([A-Za-z0-9][A-Za-z0-9 &_-]{1,60}?)\s+(?:project|board)\b"
+    r"|\b(?:on|to|in)\s+([A-Za-z0-9][A-Za-z0-9 &_-]{1,60}?)(?:\s+(?:this|during\s+the\s+current|current|last)\s+(?:month|week|year)|[?.!]*\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _project_logged_time_ranking_answer(
+    question: str,
+    is_admin: bool = False,
+    workspace_id: str | None = None,
+) -> ExactResult | None:
+    """Rank users by total loggedTime on cards belonging to a matched board/project."""
+    text = " ".join((question or "").split())
+    if not _PROJECT_LOGGED_TIME_RE.search(text):
+        return None
+    m = _PROJECT_TARGET_RE.search(text)
+    if not m:
+        return None
+    project_name = (m.group(1) or m.group(2) or "").strip(" .?!'\"")
+    if not project_name:
+        return None
+    if not is_admin:
+        return ExactResult(
+            collection="cards", total=0, records=[],
+            conditions="unauthorized project logged-time ranking",
+            complete=True, source="auth", operation="aggregate",
+            direct_answer="You are not authorized to view other employees' logged-time rankings.",
+            timings={"plan": 0, "db": 0},
+        )
+
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    tokens = re.findall(r"[A-Za-z0-9]+", project_name)
+    if not tokens:
+        return None
+    name_filter = {"$and": [
+        {"$or": [
+            {field: {"$regex": re.escape(token), "$options": "i"}}
+            for field in ("name", "title")
+        ]} for token in tokens
+    ]}
+    b_clauses = [name_filter]
+    ws_flt = _workspace_filter("boards", workspace_id, db)
+    if ws_flt:
+        b_clauses.append(ws_flt)
+    boards = list(db["boards"].find(_and_merge(*b_clauses), {"_id": 1, "name": 1, "title": 1}).limit(10))
+    period = _extract_period(text, workspace_id=workspace_id)
+    p_start = period.get("start") if isinstance(period, dict) else None
+    p_end = period.get("end") if isinstance(period, dict) else None
+
+    if boards:
+        board_ids = _id_variants([b["_id"] for b in boards])
+        board_label = boards[0].get("name") or boards[0].get("title") or project_name
+        cards = list(db["cards"].find(
+            {"$or": [{"board": {"$in": board_ids}}, {"boardId": {"$in": board_ids}}]},
+            {"_id": 1, "loggedTime": 1},
+        ))
+    else:
+        task_name = re.sub(r"\s+(?:task|card)$", "", project_name, flags=re.IGNORECASE).strip() or project_name
+        task_tokens = re.findall(r"[A-Za-z0-9]+", task_name)
+        t_filter = {"$and": [
+            {"$or": [
+                {field: {"$regex": re.escape(tok), "$options": "i"}}
+                for field in ("title", "name")
+            ]} for tok in task_tokens
+        ]}
+        c_clauses = [t_filter]
+        c_ws_flt = _workspace_filter("cards", workspace_id, db)
+        if c_ws_flt:
+            c_clauses.append(c_ws_flt)
+        cards = list(db["cards"].find(_and_merge(*c_clauses), {"_id": 1, "title": 1, "name": 1, "loggedTime": 1}).limit(20))
+        if not cards:
+            return ExactResult(
+                collection="boards", total=0, records=[], conditions=f"board_or_task={project_name}",
+                complete=True, source="boards", operation="lookup",
+                direct_answer=f"No project/board or task matching '{project_name}' was found in this workspace.",
+                timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+            )
+        board_label = cards[0].get("title") or cards[0].get("name") or task_name
+
+    user_minutes: dict[str, float] = {}
+    for card in cards:
+        entries = card.get("loggedTime") or []
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            uid = entry.get("user") or entry.get("userId") or entry.get("memberId") or entry.get("createdBy")
+            if uid is None:
+                continue
+            if p_start and p_end:
+                dt_val = entry.get("loggedAt") or entry.get("date") or entry.get("createdAt")
+                if isinstance(dt_val, datetime):
+                    dt_cmp = dt_val.replace(tzinfo=None)
+                    ps = p_start.replace(tzinfo=None)
+                    pe = p_end.replace(tzinfo=None)
+                    if not (ps <= dt_cmp <= pe):
+                        continue
+            mins = 0.0
+            if entry.get("minutes") is not None:
+                mins = float(entry["minutes"])
+            elif entry.get("duration") is not None:
+                mins = float(entry["duration"])
+            elif entry.get("hours") is not None:
+                mins = float(entry["hours"]) * 60.0
+            elif entry.get("seconds") is not None:
+                mins = float(entry["seconds"]) / 60.0
+            if mins > 0:
+                uid_str = str(uid)
+                user_minutes[uid_str] = user_minutes.get(uid_str, 0.0) + mins
+
+    if not user_minutes:
+        return ExactResult(
+            collection="cards", total=0, records=[], conditions=f"board={board_label}",
+            complete=True, source="cards", operation="aggregate",
+            direct_answer=f"No logged time was recorded on **{board_label}** for the requested period.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    users_map: dict[str, str] = {}
+    for u in db["users"].find(
+        {"_id": {"$in": _id_variants(list(user_minutes.keys()))}},
+        {"_id": 1, "name": 1, "fullName": 1, "email": 1},
+    ):
+        users_map[str(u["_id"])] = u.get("name") or u.get("fullName") or u.get("email") or str(u["_id"])
+
+    ranked = sorted(user_minutes.items(), key=lambda kv: kv[1], reverse=True)
+    total_mins = sum(mins for _, mins in ranked)
+    top_uid, top_mins = ranked[0]
+    top_name = users_map.get(top_uid, top_uid)
+    lines = [
+        f"**Total Logged Time on {board_label}:** {round(total_mins / 60.0, 2)} hrs ({int(round(total_mins))} mins)",
+        f"**Top Contributor:** {top_name} ({round(top_mins / 60.0, 2)} hrs / {int(round(top_mins))} mins)",
+        "\n**Breakdown:**",
+    ]
+    for uid_str, mins in ranked[:10]:
+        lines.append(f"- {users_map.get(uid_str, uid_str)}: {round(mins / 60.0, 2)} hrs ({int(round(mins))} mins)")
+
+    return ExactResult(
+        collection="cards", total=len(ranked), records=[], conditions=f"board={board_label}",
+        complete=True, source="cards", operation="aggregate",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+def _holidays_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Answer company/workspace holiday questions from the 'holidays' collection."""
+    if not re.search(r"\bholidays?\b", question or "", re.IGNORECASE):
+        return None
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    if "holidays" not in db.list_collection_names():
+        return ExactResult(
+            collection="holidays", total=0, records=[], conditions="holidays",
+            complete=True, source="holidays", operation="list",
+            direct_answer="No company holidays are recorded in this workspace.",
+            timings={"plan": 0, "db": 0},
+        )
+    clauses = []
+    ws_flt = _workspace_filter("holidays", workspace_id, db)
+    if ws_flt:
+        clauses.append(ws_flt)
+    if re.search(r"\bupcoming\b", question or "", re.IGNORECASE):
+        now = _workspace_now(workspace_id, db=db)
+        clauses.append({"$or": [{"date": {"$gte": now}}, {"startDate": {"$gte": now}}]})
+    docs = list(db["holidays"].find(_and_merge(*clauses) if clauses else {}).limit(50))
+    if not docs:
+        return ExactResult(
+            collection="holidays", total=0, records=[], conditions="holidays",
+            complete=True, source="holidays", operation="list",
+            direct_answer="No upcoming company holidays are recorded in this workspace.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+    lines = [f"**Company Holidays ({len(docs)}):**"]
+    for h in docs:
+        name = h.get("name") or h.get("title") or "Holiday"
+        dt = h.get("date") or h.get("startDate") or ""
+        lines.append(f"- {name}" + (f" ({str(dt)[:10]})" if dt else ""))
+    return ExactResult(
+        collection="holidays", total=len(docs), records=[], conditions="holidays",
+        complete=True, source="holidays", operation="list",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_USER_JOB_TITLE_RE = re.compile(
+    r"(?:"
+    r"(?:what\s+is|can\s+you\s+tell\s+me)\s+(?:the\s+)?(?:official\s+|professional\s+)?(?:job\s+title|jo[bn]\s+role|job\s+designation|designation|position)\s+(?:of|for)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)"
+    r"|what\s+position\s+does\s+(?:the\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+hold"
+    r"|(?:what\s+is|can\s+you\s+tell\s+me)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)(?:[’']s)?\s+(?:official\s+|professional\s+)?(?:job\s+title|jo[bn]\s+role|job\s+designation|designation|position|role)"
+    r"|which\s+role\s+is\s+assigned\s+to\s+(?:the\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)"
+    r")[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _user_job_title_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Look up an employee's job title / designation / position / role from the users collection."""
+    m = _USER_JOB_TITLE_RE.search(" ".join((question or "").split()))
+    if not m:
+        return None
+    person = next((g for g in m.groups() if g), "").strip(" .?!'\"")
+    if not person or person.lower() in {"this employee", "the employee", "employee"}:
+        return None
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    matches = _users_named_in_workspace(person, workspace_id, db)
+    if not matches:
+        return ExactResult(
+            collection="users", total=0, records=[], conditions=f"user={person}",
+            complete=True, source="users", operation="lookup",
+            direct_answer=f"No matching employee was found in this workspace for '{person}'.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+    u = db["users"].find_one(
+        {"_id": matches[0]["_id"]},
+        {"_id": 1, "name": 1, "fullName": 1, "email": 1, "role": 1,
+         "title": 1, "jobTitle": 1, "job_title": 1, "designation": 1, "position": 1},
+    ) or matches[0]
+    name = u.get("name") or u.get("fullName") or u.get("email") or person
+    title = u.get("title")
+    if title:
+        ans = f"{name}'s job title is **{title}**."
+    else:
+        ans = f"Job title is unavailable for {name}."
+    return ExactResult(
+        collection="users", total=1, records=[], conditions=f"user={name}",
+        complete=True, source="users", operation="lookup",
+        direct_answer=ans,
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_ENTITY_STATUS_RE = re.compile(
+    r"^\s*(?:what\s+is|can\s+you\s+tell\s+me|show(?:\s+me)?|get)\s+(?:the\s+)?(?:current\s+)?"
+    r"(?:status|progress|state)\s+(?:of|for)\s+(?:the\s+)?(.+?)(?:\s+(?:project|board|task|card))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _entity_status_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Look up the exact status of a project (boards) or task (cards)."""
+    m = _ENTITY_STATUS_RE.fullmatch(" ".join((question or "").split()))
+    if not m:
+        return None
+    target = m.group(1).strip(" .?!'\"")
+    if not target or target.lower() in {"this workspace", "the workspace", "my tasks", "all projects"}:
+        return None
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    tokens = re.findall(r"[A-Za-z0-9]+", target)
+    if not tokens:
+        return None
+
+    def _name_flt(fields):
+        return {"$and": [
+            {"$or": [{f: {"$regex": re.escape(t), "$options": "i"}} for f in fields]}
+            for t in tokens
+        ]}
+
+    # 1. Search boards (projects)
+    b_clauses = [_name_flt(("name", "title")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+    b_ws = _workspace_filter("boards", workspace_id, db)
+    if b_ws:
+        b_clauses.append(b_ws)
+    board = db["boards"].find_one(_and_merge(*b_clauses), {"_id": 1, "name": 1, "title": 1, "status": 1})
+    if board:
+        b_name = board.get("name") or board.get("title") or target
+        b_status = board.get("status")
+        ans = (f"The current status of project **{b_name}** is **{b_status}**."
+               if b_status else f"Status is unavailable for project **{b_name}**.")
+        return ExactResult(
+            collection="boards", total=1, records=[], conditions=f"board={b_name}",
+            complete=True, source="boards", operation="lookup",
+            direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    # 2. Search cards (tasks)
+    c_clauses = [_name_flt(("title", "name")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+    c_ws = _workspace_filter("cards", workspace_id, db)
+    if c_ws:
+        c_clauses.append(c_ws)
+    card = db["cards"].find_one(_and_merge(*c_clauses), {"_id": 1, "title": 1, "name": 1, "status": 1})
+    if card:
+        c_name = card.get("title") or card.get("name") or target
+        c_status = card.get("status")
+        ans = (f"The current status of task **{c_name}** is **{c_status}**."
+               if c_status else f"Status is unavailable for task **{c_name}**.")
+        return ExactResult(
+            collection="cards", total=1, records=[], conditions=f"card={c_name}",
+            complete=True, source="cards", operation="lookup",
+            direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    return ExactResult(
+        collection="boards", total=0, records=[], conditions=f"target={target}",
+        complete=True, source="boards", operation="lookup",
+        direct_answer=f"Status is unavailable: no active project or task matching '{target}' was found.",
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_ENTITY_DESCRIPTION_RE = re.compile(
+    r"^\s*(?:what\s+is|can\s+you\s+tell\s+me|show(?:\s+me)?|get)\s+(?:the\s+)?"
+    r"(?:description|summary|details)\s+(?:of|for)\s+(?:the\s+)?(.+?)(?:\s+(?:project|board|task|card))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_html_description(raw: str | None) -> str:
+    """Convert HTML description content into clean, readable plain text."""
+    if not raw or not isinstance(raw, str):
+        return ""
+    import html as _html
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:p|div|li|h[1-6]|tr)>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<li[^>]*>", "- ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = _html.unescape(text)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def _entity_description_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Look up the description of a project (boards) or task (cards)."""
+    m = _ENTITY_DESCRIPTION_RE.fullmatch(" ".join((question or "").split()))
+    if not m:
+        return None
+    target = m.group(1).strip(" .?!'\"")
+    if not target or target.lower() in {"this workspace", "the workspace"}:
+        return None
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    tokens = re.findall(r"[A-Za-z0-9]+", target)
+    if not tokens:
+        return None
+
+    def _name_flt(fields):
+        return {"$and": [
+            {"$or": [{f: {"$regex": re.escape(t), "$options": "i"}} for f in fields]}
+            for t in tokens
+        ]}
+
+    # 1. Search boards (projects)
+    b_clauses = [_name_flt(("name", "title")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+    b_ws = _workspace_filter("boards", workspace_id, db)
+    if b_ws:
+        b_clauses.append(b_ws)
+    board = db["boards"].find_one(_and_merge(*b_clauses), {"_id": 1, "name": 1, "title": 1, "description": 1})
+    if board:
+        b_name = board.get("name") or board.get("title") or target
+        desc = _clean_html_description(board.get("description"))
+        ans = (f"**Description of project {b_name}:**\n{desc}"
+               if desc else f"Description is unavailable for project **{b_name}**.")
+        return ExactResult(
+            collection="boards", total=1, records=[], conditions=f"board={b_name}",
+            complete=True, source="boards", operation="lookup",
+            direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    # 2. Search cards (tasks)
+    c_clauses = [_name_flt(("title", "name")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+    c_ws = _workspace_filter("cards", workspace_id, db)
+    if c_ws:
+        c_clauses.append(c_ws)
+    card = db["cards"].find_one(_and_merge(*c_clauses), {"_id": 1, "title": 1, "name": 1, "description": 1})
+    if card:
+        c_name = card.get("title") or card.get("name") or target
+        desc = _clean_html_description(card.get("description"))
+        ans = (f"**Description of task {c_name}:**\n{desc}"
+               if desc else f"Description is unavailable for task **{c_name}**.")
+        return ExactResult(
+            collection="cards", total=1, records=[], conditions=f"card={c_name}",
+            complete=True, source="cards", operation="lookup",
+            direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    return ExactResult(
+        collection="boards", total=0, records=[], conditions=f"target={target}",
+        complete=True, source="boards", operation="lookup",
+        direct_answer=f"Description is unavailable: no active project or task matching '{target}' was found.",
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_PRIORITY_TASK_COUNT_RE = re.compile(
+    r"^\s*how\s+many\s+(high|medium|low|urgent|critical)[- ]priority\s+tasks?\s+"
+    r"(?:are\s+)?(?:(?:open|active|pending)\s+)?(?:in|on|for)\s+(?:the\s+)?(.+?)(?:\s+(?:project|board))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+_ENTITY_PRIORITY_RE = re.compile(
+    r"^\s*(?:what\s+is|can\s+you\s+tell\s+me|show(?:\s+me)?|get)\s+(?:the\s+)?priority\s+(?:of|for)\s+(?:the\s+)?(.+?)(?:\s+(?:project|board|task|card))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _entity_priority_answer(question: str, workspace_id: str | None = None) -> ExactResult | None:
+    """Answer project/task priority lookups and priority-filtered task counts."""
+    text = " ".join((question or "").split())
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+
+    def _name_flt(tokens, fields):
+        return {"$and": [
+            {"$or": [{f: {"$regex": re.escape(t), "$options": "i"}} for f in fields]}
+            for t in tokens
+        ]}
+
+    if mc := _PRIORITY_TASK_COUNT_RE.fullmatch(text):
+        prio, target = mc.group(1).lower(), mc.group(2).strip(" .?!'\"")
+        tokens = re.findall(r"[A-Za-z0-9]+", target)
+        if not tokens:
+            return None
+        b_clauses = [_name_flt(tokens, ("name", "title")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+        b_ws = _workspace_filter("boards", workspace_id, db)
+        if b_ws:
+            b_clauses.append(b_ws)
+        board = db["boards"].find_one(_and_merge(*b_clauses), {"_id": 1, "name": 1, "title": 1})
+        if not board:
+            return ExactResult(
+                collection="boards", total=0, records=[], conditions=f"board={target}",
+                complete=True, source="boards", operation="count",
+                direct_answer=f"No active project/board matching '{target}' was found in this workspace.",
+                timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+            )
+        b_name = board.get("name") or board.get("title") or target
+        c_clauses = [
+            {"$or": [{"board": {"$in": _id_variants([board["_id"]])}}, {"boardId": {"$in": _id_variants([board["_id"]])}}]},
+            {"priority": re.compile(rf"^{re.escape(prio)}$", re.IGNORECASE)},
+            {"isDeleted": {"$ne": True}},
+            {"isArchived": {"$ne": True}},
+        ]
+        if re.search(r"\b(?:open|active|pending)\b", text, re.IGNORECASE):
+            c_clauses.append({"status": {"$not": re.compile(r"^(?:completed|done|closed)$", re.IGNORECASE)}})
+        count = db["cards"].count_documents(_and_merge(*c_clauses))
+        return ExactResult(
+            collection="cards", total=count, records=[], conditions=f"board={b_name}, priority={prio}",
+            complete=True, source="cards", operation="count",
+            direct_answer=f"There {'is' if count == 1 else 'are'} **{count}** {prio}-priority task(s) in **{b_name}**.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    if mp := _ENTITY_PRIORITY_RE.fullmatch(text):
+        target = mp.group(1).strip(" .?!'\"")
+        tokens = re.findall(r"[A-Za-z0-9]+", target)
+        if not tokens:
+            return None
+        b_clauses = [_name_flt(tokens, ("name", "title")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+        b_ws = _workspace_filter("boards", workspace_id, db)
+        if b_ws:
+            b_clauses.append(b_ws)
+        board = db["boards"].find_one(_and_merge(*b_clauses), {"_id": 1, "name": 1, "title": 1, "priority": 1})
+        if board:
+            b_name = board.get("name") or board.get("title") or target
+            p = board.get("priority")
+            ans = (f"The priority of project **{b_name}** is **{p}**."
+                   if p else f"Priority is unavailable for project **{b_name}**.")
+            return ExactResult(
+                collection="boards", total=1, records=[], conditions=f"board={b_name}",
+                complete=True, source="boards", operation="lookup",
+                direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+            )
+        c_clauses = [_name_flt(tokens, ("title", "name")), {"isDeleted": {"$ne": True}}, {"isArchived": {"$ne": True}}]
+        c_ws = _workspace_filter("cards", workspace_id, db)
+        if c_ws:
+            c_clauses.append(c_ws)
+        card = db["cards"].find_one(_and_merge(*c_clauses), {"_id": 1, "title": 1, "name": 1, "priority": 1})
+        if card:
+            c_name = card.get("title") or card.get("name") or target
+            p = card.get("priority")
+            ans = (f"The priority of task **{c_name}** is **{p}**."
+                   if p else f"Priority is unavailable for task **{c_name}**.")
+            return ExactResult(
+                collection="cards", total=1, records=[], conditions=f"card={c_name}",
+                complete=True, source="cards", operation="lookup",
+                direct_answer=ans, timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+            )
+        return ExactResult(
+            collection="boards", total=0, records=[], conditions=f"target={target}",
+            complete=True, source="boards", operation="lookup",
+            direct_answer=f"Priority is unavailable: no active project or task matching '{target}' was found.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+    return None
+
+
+_WORK_SESSION_RE = re.compile(
+    r"(?:"
+    r"(?:on\s+)?which\s+(?:project\s+)?tasks?\s+(?:(?:is|are)\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working(?:\s+on)?|handling)\s+today"
+    r"|what\s+tasks?\s+have\s+been\s+assigned\s+to\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+for\s+today"
+    r"|can\s+you\s+tell\s+me\s+which\s+tasks?\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+is\s+(?:currently\s+)?working\s+on\s+today"
+    r"|what\s+is\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:currently\s+)?occupied\s+with\s+today"
+    r"|([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working\s+on|handling)\s+which\s+(?:project\s+)?tasks?\s+today"
+    r")[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _work_session_answer(
+    question: str,
+    current_user_id: str | None = None,
+    is_admin: bool = False,
+    workspace_id: str | None = None,
+) -> ExactResult | None:
+    """Retrieve today's active/recorded tasks for an employee from the 'worksessions' collection."""
+    m = _WORK_SESSION_RE.search(" ".join((question or "").split()))
+    if not m:
+        return None
+    person = next((g for g in m.groups() if g), "").strip(" .?!'\"")
+    if not person:
+        return None
+
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    if "worksessions" not in db.list_collection_names():
+        return ExactResult(
+            collection="worksessions", total=0, records=[], conditions="worksessions unavailable",
+            complete=True, source="worksessions", operation="list",
+            direct_answer="Work session data is unavailable in this workspace.",
+            timings={"plan": 0, "db": 0},
+        )
+
+    # First-person captures ("iam working", "i am working", "am i working")
+    # refer to the signed-in user, not an employee named e.g. "iam".
+    normalized_person = " ".join(person.lower().replace("'", "").split())
+    if normalized_person in {"i", "iam", "im", "me", "myself", "my", "mine", "i am", "am i", "do i"}:
+        if not current_user_id or str(current_user_id).startswith("guest:"):
+            return ExactResult(
+                collection="worksessions", total=0, records=[], conditions="unauthorized",
+                complete=True, source="auth", operation="list",
+                direct_answer="Please sign in to view your work sessions.",
+                timings={"plan": 0, "db": 0},
+            )
+        self_doc = db["users"].find_one({"_id": {"$in": _id_variants([current_user_id])}})
+        matches = [self_doc] if self_doc else []
+    else:
+        matches = _users_named_in_workspace(person, workspace_id, db)
+    if not matches:
+        return ExactResult(
+            collection="worksessions", total=0, records=[], conditions=f"user={person}",
+            complete=True, source="worksessions", operation="list",
+            direct_answer=f"No matching employee was found in this workspace for '{person}'.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    u = matches[0]
+    u_id = u["_id"]
+    u_name = u.get("name") or u.get("fullName") or u.get("email") or person
+    if not is_admin and current_user_id and str(u_id) != str(current_user_id):
+        return ExactResult(
+            collection="worksessions", total=0, records=[], conditions="unauthorized",
+            complete=True, source="auth", operation="list",
+            direct_answer="You are not authorized to view other employees' work sessions.",
+            timings={"plan": 0, "db": 0},
+        )
+
+    date_key = _workspace_now(workspace_id, db=db).strftime("%Y-%m-%d")
+    clauses = [{"user": {"$in": _id_variants([u_id])}}, {"workDateKey": date_key}]
+    ws_flt = _workspace_filter("worksessions", workspace_id, db)
+    if ws_flt:
+        clauses.append(ws_flt)
+
+    sessions = list(db["worksessions"].find(_and_merge(*clauses), {"segments": 1}))
+    seen_tasks: dict[str, tuple[str, str, str]] = {}
+    for sess in sessions:
+        for seg in sess.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            title = (seg.get("taskTitle") or "").strip()
+            proj = (seg.get("projectName") or "").strip()
+            kind = (seg.get("kind") or "").strip()
+            task_id = str(seg.get("task") or title or "")
+            if not title and not proj:
+                continue
+            key = f"{task_id}|{title}|{proj}"
+            if key not in seen_tasks:
+                seen_tasks[key] = (title or "Untitled task", proj, kind)
+
+    if not seen_tasks:
+        return ExactResult(
+            collection="worksessions", total=0, records=[], conditions=f"user={u_name}, date={date_key}",
+            complete=True, source="worksessions", operation="list",
+            direct_answer=f"No work session tasks were recorded for **{u_name}** on {date_key}.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    lines = [f"**Work Session Tasks for {u_name} ({date_key}):**"]
+    for title, proj, kind in seen_tasks.values():
+        meta = " — ".join(p for p in (proj, kind) if p)
+        lines.append(f"- {title}" + (f" ({meta})" if meta else ""))
+
+    return ExactResult(
+        collection="worksessions", total=len(seen_tasks), records=[],
+        conditions=f"user={u_name}, date={date_key}",
+        complete=True, source="worksessions", operation="list",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
 def try_structured(question: str, history: list = None, current_user_id: str = None, is_admin: bool = False,
                    restrict_unscoped: bool = False, workspace_id: str = None):
     """-> ExactResult, or None when similarity search should handle the question.
@@ -5386,6 +7250,35 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
     the answers below that have no internal scope enforcement (user attributes, person
     lookups, employee work status, planner/catalog reads) run only for admins.
     """
+    self_identity = _self_account_identity_answer(question, current_user_id=current_user_id, workspace_id=workspace_id)
+    if self_identity is not None:
+        return self_identity
+
+    # Personal attendance-vs-leave reconciliation ("holidays I took this
+    # month") must precede the company-holidays handler below.
+    missing_attendance = _missing_attendance_answer(
+        question, current_user_id=current_user_id, workspace_id=workspace_id)
+    if missing_attendance is not None:
+        missing_attendance.context = _context(missing_attendance)
+        missing_attendance.timings = {"plan": 0, **missing_attendance.timings}
+        return missing_attendance
+
+    project_status = _project_status_answer(question, workspace_id=workspace_id)
+    if project_status is not None:
+        return project_status
+
+    project_logged_time = _project_logged_time_ranking_answer(question, is_admin=is_admin, workspace_id=workspace_id)
+    if project_logged_time is not None:
+        return project_logged_time
+
+    holidays_res = _holidays_answer(question, workspace_id=workspace_id)
+    if holidays_res is not None:
+        return holidays_res
+
+    job_title_res = _user_job_title_answer(question, workspace_id=workspace_id)
+    if job_title_res is not None:
+        return job_title_res
+
     workspace_employee_list = _workspace_employee_list_answer(question, is_admin=is_admin, workspace_id=workspace_id)
     if workspace_employee_list is not None:
         workspace_employee_list.timings = {"plan": 0, "db": 0}
@@ -5444,6 +7337,11 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
 
     try:
         began = time.perf_counter()
+        workspace_role_list = _workspace_role_members_list_answer(question, workspace_id=workspace_id)
+        if workspace_role_list is not None:
+            workspace_role_list.context = _context(workspace_role_list)
+            workspace_role_list.timings = {"plan": 0, "db": round((time.perf_counter() - began) * 1000)}
+            return workspace_role_list
         workspace_role = _workspace_role_answer(question, workspace_id=workspace_id)
         if workspace_role is not None:
             workspace_role.context = _context(workspace_role)
@@ -5463,7 +7361,7 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
         if user_attr is not None:
             user_attr.timings = {"plan": round((time.perf_counter() - began) * 1000), **user_attr.timings}
             return user_attr
-        assignee_count = _assignee_count_answer(question)
+        assignee_count = _assignee_count_answer(question, history=history, workspace_id=workspace_id)
         if assignee_count is not None:
             assignee_count.context = _context(assignee_count)
             assignee_count.timings = {"plan": round((time.perf_counter() - began) * 1000),
@@ -5477,6 +7375,16 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
         if employee_work is not None:
             employee_work.timings = {"plan": round((time.perf_counter() - began) * 1000), **employee_work.timings}
             return employee_work
+        if settings.LLM_MONGO_QUERY_ENABLED and is_admin:
+            from . import mongo_read_planner
+
+            result = mongo_read_planner.run(
+                question, history=history, verified_user=current_user_id,
+                workspace_id=workspace_id, is_admin=is_admin,
+            )
+            if result is not None:
+                result.context = result.context or _context(result)
+                return result
         catalog = build_catalog()
         if not catalog:
             return None
@@ -5521,12 +7429,12 @@ def try_structured(question: str, history: list = None, current_user_id: str = N
         logger.info("Exact query on %s via %s: %d matching (%s) timings=%s", result.collection, source,
                     result.total, result.conditions, result.timings)
         return result
-    except ChatbotError as exc:
-        logger.warning("Exact query skipped: %s", exc.message)
-        return None
-    except Exception:
-        logger.exception("Exact query failed; falling back to similarity search")
-        return None
+    except ChatbotError:
+        raise
+    except Exception as exc:
+        logger.error("event=exact_query_failed component=structured_query exception_type=%s",
+                     type(exc).__name__)
+        raise
 
 
 def try_current_user_work(question: str, user_id: str, history: list = None, user_name: str = None,
@@ -5534,7 +7442,19 @@ def try_current_user_work(question: str, user_id: str, history: list = None, use
     """Resolve personal work questions against the authenticated account's ID."""
     if not settings.STRUCTURED_QUERIES:
         return None
-    is_personal_leave = bool(re.search(r"\b(?:my|mine|myself)\b", question, re.IGNORECASE) and re.search(r"\bleaves?\b", question, re.IGNORECASE))
+    missing_attendance = _missing_attendance_answer(
+        question, current_user_id=user_id, workspace_id=workspace_id)
+    if missing_attendance is not None:
+        missing_attendance.context = _context(missing_attendance)
+        return missing_attendance
+    is_leave_question = bool(re.search(r"\bleaves?\b", question, re.IGNORECASE))
+    is_personal_leave = bool(
+        is_leave_question
+        and (
+            re.search(r"\b(?:my|mine|myself)\b", question, re.IGNORECASE)
+            or _WORKSPACE_SCOPE_PATTERN.search(question)
+        )
+    )
     if is_personal_leave:
         leave_requests = _leave_requests_answer(
             question, current_user_id=user_id, history=history, user_name=user_name,
@@ -5549,7 +7469,7 @@ def try_current_user_work(question: str, user_id: str, history: list = None, use
     is_personal_attendance = (
         not is_team_attendance
         and bool(
-            (re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b", question, re.IGNORECASE)
+            (re.search(r"\b(?:my|mine|myself)\b|\bam\s+i\b|\bwas\s+i\b|\bdid\s+i\b|\bdo\s+i\b", question, re.IGNORECASE)
                  or (is_attendance_work_hours_question(question, history)
                      and (re.search(r"\b(?:i|me)\b", question, re.IGNORECASE)
                           or _work_hours_history_is_personal(history))))

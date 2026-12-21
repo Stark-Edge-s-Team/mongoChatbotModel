@@ -31,7 +31,7 @@ SAMPLE = {
     "memberships": [
         {"user": U_AISHA, "workspace": WS_ACME, "role": "employee", "status": "active"},
         {"user": U_ROHAN, "workspace": WS_BETA, "role": "employee", "status": "active"},
-        {"user": U_MEERA, "workspace": WS_ACME, "role": "admin", "status": "inactive"},
+        {"user": U_MEERA, "workspace": WS_ACME, "role": "admin", "status": "active"},
     ],
     "projects": [
         {"_id": P_H4T, "project": "Health4Travel", "status": "completed", "priority": "medium",

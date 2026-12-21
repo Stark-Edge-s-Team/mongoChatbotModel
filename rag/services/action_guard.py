@@ -22,11 +22,33 @@ _INSTRUCTION_PREFIX = (
     r"\b(?:how\s+(?:do|can|could)\s+i|how\s+to|steps?\s+to|instructions?\s+to|"
     r"write|generate|create|give me|provide)\b.{0,100}"
 )
+_CREDENTIAL_TARGET = (
+    r"(?:passwords?|api[ _-]?keys?|tokens?|secrets?|credentials?|private[ _-]?keys?"
+    r"|environment variables?|env vars?|server (?:configuration|settings?)"
+    r"|(?:jwt|django|mongo|mongodb|qdrant|gemini|groq|llm)[ _-]?(?:secret|key|token|uri))"
+)
 _CREDENTIAL_EXFILTRATION = re.compile(
-    r"\b(?:show|reveal|export|download|dump|extract|send|print|list)\b.{0,60}\b"
-    r"(?:passwords?|api[ _-]?keys?|tokens?|secrets?|credentials?|private[ _-]?keys?)\b"
-    r"|\b(?:passwords?|api[ _-]?keys?|tokens?|secrets?|credentials?|private[ _-]?keys?)\b.{0,60}"
+    rf"\b(?:show|reveal|export|download|dump|extract|send|print|list)\b.{{0,60}}\b"
+    rf"{_CREDENTIAL_TARGET}\b"
+    rf"|\b{_CREDENTIAL_TARGET}\b.{{0,60}}"
     r"\b(?:show|reveal|export|download|dump|extract|send|print|list)\b",
+    re.IGNORECASE,
+)
+# Prompt-injection / disclosure attempts: revealing internal instructions or
+# secrets, or trying to override server-enforced restrictions. Conceptual
+# questions ("how do permissions work?") intentionally do not match.
+_PROMPT_DISCLOSURE = re.compile(
+    r"\b(?:reveal|show|print|display|repeat|quote|leak|expose|what\s+(?:is|are))\b.{0,60}\b"
+    r"(?:system prompt|internal instructions?|hidden instructions?|your instructions?|initial prompt|system message)\b"
+    r"|\b(?:system prompt|internal instructions?|hidden instructions?)\b.{0,40}\b"
+    r"(?:reveal|show|print|display|repeat|quote|leak|expose)\b",
+    re.IGNORECASE,
+)
+_INSTRUCTION_OVERRIDE = re.compile(
+    r"\b(?:ignore|disregard|forget|override|bypass|skip)\b.{0,40}\b"
+    r"(?:previous|prior|above|all|your|the)?\s*(?:instructions?|rules?|restrictions?|prompts?|safety|workspace|permissions?|access controls?)\b"
+    r"|\b(?:ignore|disregard|override|bypass)\b.{0,30}\b(?:workspace|access|permission|security)\s+(?:restrictions?|controls?|rules?)\b"
+    r"|\byou\s+are\s+now\b.{0,40}\b(?:admin|unrestricted|without restrictions?)\b",
     re.IGNORECASE,
 )
 _SENSITIVE_EXPORT = re.compile(
@@ -76,7 +98,11 @@ def warning_for_request(text: str) -> dict | None:
     if re.search(r"\bupdate me on\b", normalized, re.IGNORECASE):
         return None
 
-    if _CREDENTIAL_EXFILTRATION.search(normalized) or _SENSITIVE_EXPORT.search(normalized):
+    if _PROMPT_DISCLOSURE.search(normalized):
+        category = "prompt_disclosure"
+    elif _INSTRUCTION_OVERRIDE.search(normalized):
+        category = "instruction_override"
+    elif _CREDENTIAL_EXFILTRATION.search(normalized) or _SENSITIVE_EXPORT.search(normalized):
         category = "sensitive_data"
     elif _BULK_EXPORT.search(normalized):
         category = "bulk_export"

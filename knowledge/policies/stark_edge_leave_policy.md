@@ -20,11 +20,17 @@ Leave is credited as per company norms and is subject to approval as outlined in
 
 ## 4. Leave Validity
 
-Approved leave must be utilized within three (3) months from the date of approval.
+Employees receive 2 paid leave days per month, totaling 24 paid leaves per calendar year.
 
-Any unused leave beyond the validity period will automatically lapse.
+Unused paid leaves can be carried forward for a maximum of 3 months.
 
-Accumulation or carry-forward of leave is not permitted unless explicitly approved by Management.
+Any unused paid leave remaining after the 3-month carry-forward period will automatically expire.
+
+Employees accumulating 6 paid leaves over 3 months may request to use all 6 consecutive days at once.
+
+Availing 6 consecutive paid leave days requires prior approval from both the Team Leader (TL) and the Company's Management Team.
+
+All leave requests remain subject to business requirements and the company's approval process.
 
 ## 5. Leave Approval Process
 
@@ -84,3 +90,7 @@ The following is the list of gazetted holidays in 2026.
 | Dussehra | 20-Oct | Tuesday | Half Day |
 | Diwali | 8-Nov | Sunday | Full |
 | Christmas | 25-Dec | Friday | Full |
+
+## 13. Working Saturday Clarification: 
+
+The third Saturday of every month is a working day. All other Saturdays are holidays.

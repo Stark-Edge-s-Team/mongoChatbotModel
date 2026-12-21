@@ -78,12 +78,13 @@ An enterprise-grade, retrieval-augmented intelligence system designed to answer 
 
 ### C. Self-Healing Vector Store (Qdrant)
 - **Automatic Payload Indexing**: On startup, `embedding_store.ensure_indexes()` verifies and creates required Qdrant payload schema indexes (including integer index on `metadata.chunk_index`, keyword index on `metadata.workspace_id`, and `reference_ids`).
-- **Resilient Multi-Hop Expansion**: Reverse relationship lookups (`find_referencing_batch`) run inside non-fatal handlers, allowing multi-hop queries to fall back gracefully to primary search hits without aborting user chat turns.
+- **Reliable Multi-Hop Expansion**: Reverse relationship lookups (`find_referencing_batch`) are part of the retrieval result; Qdrant or network failures are surfaced through the standard API error response instead of silently returning incomplete context.
 
 ### D. Optional LLM Mongo Read Planner
 - When enabled, the LLM receives live collection/field/reference metadata and generates a MongoDB read plan for list, count, and aggregation questions.
 - A separate executor validates every collection, field, operator, and pipeline stage. It exposes only `find`, `count_documents`, and a bounded read-only aggregation pipeline; write stages and undeclared joins are rejected.
 - The query path is off by default and requires a dedicated MongoDB URI whose account has only the built-in `read` role. Account/workspace document scopes are enforced before execution.
+- This broad LLM-planned path is admin-only and is restricted to the verified active workspace; employee access continues through the existing deterministic, per-user handlers.
 - Rollback is immediate: set `LLM_MONGO_QUERY_ENABLED=false`. The existing `structured_query.py` path and semantic retrieval then handle requests as before.
 
 ---
@@ -97,6 +98,14 @@ The system integrates two complementary data tiers:
 | **Operational Store** | **MongoDB Atlas** | Single source of truth for business data: `users`, `boards` (projects), `cards` (tasks), `subtasks`, `leaverequests`, `leavetypes`, `workspaces`, `departments`. Powers exact lists, status checks, leave balances, logged time, and permission checks. |
 | **Vector Store** | **Qdrant (Cloud / Local)** | Semantic index storing dense vector embeddings and chunk payloads (`rag_chunks` collection). Powers conceptual similarity matching, unstructured search, hybrid keyword matching, and multi-hop relationship traversals. |
 
+## Architecture and Deployment at a Glance
+
+- **Django/DRF** serves the REST API, authentication, chat history, throttling, and optional SSE streaming.
+- **MongoDB** is the source of business data; **Qdrant** stores indexed chunks and vectors. Local embeddings use FastEmbed; answer generation uses the configured Gemini or Groq provider.
+- **Ingestion** reads MongoDB, converts and chunks documents, embeds them, and upserts them to Qdrant. **Queries** use structured MongoDB reads where supported, otherwise hybrid Qdrant retrieval followed by LLM synthesis.
+- **Deploy** with Render using `render.yaml`: its build script installs the locked dependencies, runs Django migrations, and collects static assets; Gunicorn serves the app. Configure production secrets and persistent PostgreSQL, MongoDB, and Qdrant services in the Render environment, then run `python manage.py ingest --full`.
+- `requirements-lock.txt` pins and hash-verifies production dependencies. `requirements-dev-lock.txt` adds test/development dependencies. After editing either input file, regenerate its lock with `python -m pip install pip-tools` followed by `python -m piptools compile --generate-hashes --strip-extras --output-file requirements-lock.txt requirements.txt` (use `requirements-dev-lock.txt requirements-dev.txt` for the development lock). Install with `python -m pip install --require-hashes -r requirements-lock.txt`, or use the dev lock for tests.
+
 ---
 
 ## 4. Quick Start
@@ -108,9 +117,9 @@ cd MONGO_CHATBOT
 py -3.12 -m venv venv
 .\venv\Scripts\Activate.ps1
 
-# Upgrade pip and install dependencies
+# Upgrade pip and install pinned, hash-verified dependencies
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements-lock.txt
 ```
 
 ### 2. Configure Environment (`.env`)
@@ -119,6 +128,8 @@ Copy `.env.example` to `.env` and verify your settings:
 The LLM-generated Mongo read path is optional and disabled by default. To enable it, create a dedicated MongoDB user with the built-in `read` role on the chatbot database, set `MONGO_READ_ONLY_URI` to that user's URI, then set `LLM_MONGO_QUERY_ENABLED=true`. Keep this URI separate from `MONGO_URI`. Set the flag back to `false` to return immediately to the existing query implementation.
 
 Optional cross-chat memory uses Mem0 Platform and is disabled by default. Set `MEM0_ENABLED=true` and configure `MEM0_API_KEY` only after approving the external data flow: user questions and chatbot answers are sent to Mem0, scoped by account and workspace. Retrieved memories are untrusted context and are never evidence for company policy, permissions, or MongoDB facts. See the [Mem0 Python quickstart](https://docs.mem0.ai/platform/quickstart).
+
+Conversation context is enabled by default so follow-up questions can use recent turns from the same chat. To disable or re-enable context for an individual ask, include `"use_context": false` or `"use_context": true` in the `/api/v1/ask/` request. The `CHAT_CONTEXT_ENABLED=false` environment setting remains a server-wide kill switch and overrides the per-request option. Disabling context does not delete chat transcripts or prevent the current exchange from being saved.
 
 To clear saved memories for one workspace, send `DELETE /api/v1/memories/` with that `workspace_id` and the account's bearer token. This endpoint requires Mem0 to be enabled.
 
@@ -129,6 +140,8 @@ This repository includes a Render Blueprint (`render.yaml`). In Render, create a
 Set `MONGO_URI`, `MONGO_DATABASE`, `QDRANT_URL`, `QDRANT_API_KEY`, `GEMINI_API_KEY`, `DATABASE_URL`, and `JWT_SECRET` in the Render service environment. Mem0 is disabled unless explicitly enabled with a key. Use MongoDB Atlas and Qdrant Cloud, and run `python manage.py ingest --full` after deployment (or call `POST /api/v1/ingest/` with the configured `INGEST_TOKEN`) to populate the vector collection. Configure `DJANGO_CORS_ALLOWED_ORIGINS` with exact frontend origins; wildcard Render subdomains are not trusted.
 
 Render's default filesystem is ephemeral. Production chat/session records therefore use the configured persistent PostgreSQL database; the chatbot's source data and vector index live in MongoDB and Qdrant, respectively.
+
+`/api/v1/health/` probes the Django database, MongoDB, Qdrant index, and configured LLM provider; it returns HTTP `503` if any dependency is unavailable. In Render's service Logs, correlate `event=http_request` and `event=dependency_metric` entries using `request_id`. Metrics include dependency operation/status/latency, LLM token usage when returned by the provider, and answer/embedding cache hits and misses. `event=api_error`, `event=provider_failure`, and `event=retrieval_trace` provide sanitized failure and retrieval summaries; prompts, document contents, and credentials are not included in dependency metrics. For a safe smoke test, send malformed JSON to `/api/v1/ask/` and confirm a `400` JSON error with matching `request_id` and `X-Request-ID`. Do not test by placing real secrets or employee data in request paths or logs.
 
 ```ini
 # MongoDB
@@ -195,6 +208,33 @@ The REST API is versioned under `/api/v1/` and accepts standard JSON payloads.
 }
 ```
 
+### Error responses
+
+Every API error uses a consistent JSON envelope and includes a server-generated request ID in both the body and the `X-Request-ID` response header:
+
+```json
+{
+  "error": "The language model is rate-limited right now. Wait a moment and retry.",
+  "code": "llm_rate_limited",
+  "request_id": "c0f55b8a..."
+}
+```
+
+Clients should check `response.ok` before rendering an answer, display the `error` message when present, and include `request_id` when reporting a problem. The `code` field is stable for programmatic handling. Validation errors may also include field-level `details`. A degraded `/api/v1/health/` response returns HTTP `503`; dependency failures are not reported as healthy `200` responses.
+
+The frontend is maintained outside this repository. For example, its request handler should follow this shape:
+
+```javascript
+const response = await fetch(url, options);
+const body = await response.json().catch(() => ({}));
+if (!response.ok) {
+  showError(body.error || "The request could not be completed. Please try again.");
+  reportRequestId(body.request_id || response.headers.get("X-Request-ID"));
+  return;
+}
+renderAnswer(body.answer);
+```
+
 ### Example Response
 ```json
 {
@@ -226,9 +266,9 @@ The REST API is versioned under `/api/v1/` and accepts standard JSON payloads.
 ## 6. Access Control & Permissions
 
 - **Admin vs Non-Admin**:
-  - Users with `role: "admin"` in MongoDB have organization-wide visibility across all projects, cards, and team summaries in their workspace.
-  - Non-admin users (`role: "employee"`) have scoped access to their assigned work and publicly queryable status (e.g. organization out-of-office calendar).
-- **Workspace Scoping**: Every request must be tied to a valid `workspace_id`. Membership is strictly verified before data retrieval begins.
+  - An account with MongoDB `users.role: "admin"` may select any valid workspace; its data reads remain restricted to that selected workspace.
+  - Other accounts require an active `workspacememberships` (or legacy `memberships`) record in the selected workspace and have scoped access to their assigned work and publicly queryable status (e.g. organization out-of-office calendar).
+- **Workspace Scoping**: Every authenticated request must target a valid workspace. Suspended, invited, or removed memberships do not authorize non-admin accounts; legacy accounts with no membership records may use their matching `lastActiveWorkspace`.
 - **Privacy Enforcement**: Non-admins are prohibited from retrieving sensitive private leave records or private work of other employees unless querying shared team calendar status.
 
 ---
@@ -239,10 +279,18 @@ Run automated test suites to verify functionality:
 ```powershell
 # Run Django unit test suite
 python manage.py test
-
-# Verify specific leave queries and date boundaries
-python test_specific_leave_queries.py
 ```
+
+### Chatbot evaluation smoke set
+
+Run the currently available focused test suite:
+
+```powershell
+python -m pip install --require-hashes -r requirements-dev-lock.txt
+python manage.py test rag.test_streaming
+```
+
+The current working tree no longer contains the former `rag/tests.py` regression suite, so older structured-query, workspace-scope, attendance, and logged-time test references are not runnable until that coverage is restored.
 
 ---
 
@@ -341,7 +389,7 @@ Qdrant collection `rag_chunks` holds vectors and their text/metadata payloads.
 
 ## Security
 - No user account required to reach service; deploy only on trusted networks.
-- Admin determined by MongoDB role, not request role field.
+- Admin determined by MongoDB `users.role`, not the request role field. Admin queries remain restricted to the explicitly selected, valid workspace.
 - Employee cannot view another user's data; cross-user name queries return "not authenticated" style response.
 - JWT_SECRET must match between Django and frontend for account-scoped requests.
 

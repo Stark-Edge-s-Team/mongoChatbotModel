@@ -6,7 +6,9 @@ from . import api_views
 urlpatterns = [
     path("", views.index, name="index"),  # API-only root (JSON response)
     path("api/v1/ask/", api_views.AskView.as_view(), name="api_ask"),  # Ask a question and get an AI answer (with RAG)
+    path("api/v1/ask/stream/", api_views.AskStreamView.as_view(), name="api_ask_stream"),  # SSE token streaming twin of /ask/
     path("ask/", api_views.AskView.as_view(), name="ask_alias"),  # Alias of ask endpoint (same task)
+    path("ask/stream/", api_views.AskStreamView.as_view(), name="ask_stream_alias"),
     path("health/", api_views.HealthView.as_view(), name="health_alias"),  # Alias for health check
     path("api/v1/search/", api_views.SearchView.as_view(), name="api_search"),  # Semantic search over documents
     path("api/v1/memories/", api_views.MemoryDeleteView.as_view(), name="api_memories_delete"),
@@ -17,6 +19,7 @@ urlpatterns = [
     path("api/v1/chats/<str:session_id>/delete/", api_views.ChatDeleteView.as_view(), name="api_chat_delete"),  # Delete a chat session
     path("api/v1/chats/<str:session_id>/", api_views.ChatDetailView.as_view(), name="api_chat_detail"),  # Get chat session details/messages
     path("api/ask/", api_views.AskView.as_view(), name="ask"),  # Ask a question (v0 path)
+    path("api/ask/stream/", api_views.AskStreamView.as_view(), name="ask_stream"),  # SSE streaming (v0 path)
     path("api/search/", api_views.SearchView.as_view(), name="search"),  # Semantic search (v0 path)
     path("api/health/", api_views.HealthView.as_view(), name="health"),  # Health check (v0 path)
     path("api/ingest/", api_views.IngestView.as_view(), name="ingest"),  # Ingest documents (v0 path)

@@ -4,12 +4,23 @@
 
 # Secrets and environment configurations
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
 *.pem
 *.key
+*.pfx
+*.p12
+id_rsa*
+credentials*.json
 cookies.txt
+
+# Release/distribution archives (may accidentally bundle .env or databases)
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
 
 # skills
 
@@ -44,6 +55,10 @@ dist/
 # Django
 db.sqlite3
 db.sqlite3-journal
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 staticfiles/
 media/
 *.log
