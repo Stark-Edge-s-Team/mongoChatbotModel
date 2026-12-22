@@ -2569,14 +2569,14 @@ def _extract_date_from_question(text: str, anchor=None, workspace_id=None):
     if m:
         return int(m.group(1)), int(m.group(2)), int(m.group(3))
     # 2. Month word + day (e.g. August 19, Aug 19, Aug 19th, August 19 2026)
-    m = re.search(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,\s]+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b", text, re.IGNORECASE)
+    m = re.search(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[.,\s/-]+(\d{1,2})(?:st|nd|rd|th)?(?:[.,\s/-]*(\d{4}))?\b", text, re.IGNORECASE)
     if m:
         month = _MONTH_MAP[m.group(1).lower()[:3]]
         day = int(m.group(2))
         year = int(m.group(3)) if m.group(3) else None
         return year, month, day
     # 3. Day + month word (e.g. 19 August, 19th Aug 2026)
-    m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*,?\s*(\d{4}))?\b", text, re.IGNORECASE)
+    m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?[.,\s/-]+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[.,\s/-]*(\d{4}))?\b", text, re.IGNORECASE)
     if m:
         day = int(m.group(1))
         month = _MONTH_MAP[m.group(2).lower()[:3]]
@@ -4849,8 +4849,9 @@ def _leave_time_answer(question: str, history: list = None, current_user_id: str
                 date_value = str(date_raw) if date_raw else None
             extras = []
             for key, value in entry.items():
-                if key in {"_id", "user", "userId", "user_id", "hours", "minutes", "date",
-                           "createdAt", "description"} or is_sensitive(str(key)):
+                if (key in {"_id", "user", "userId", "user_id", "hours", "minutes", "date",
+                            "createdAt", "description"}
+                        or _norm(str(key)) == "manualoperationid" or is_sensitive(str(key))):
                     continue
                 if isinstance(value, bool):
                     extras.append(f"{humanize_key(key)}: {'Yes' if value else 'No'}")
@@ -5889,8 +5890,9 @@ def _logged_time_answer(question: str, history: list = None, current_user_id: st
                 date_value = str(date_raw) if date_raw else None
             extras = []
             for key, value in entry.items():
-                if key in {"_id", "user", "userId", "user_id", "hours", "minutes", "date",
-                           "createdAt", "description"} or is_sensitive(str(key)):
+                if (key in {"_id", "user", "userId", "user_id", "hours", "minutes", "date",
+                            "createdAt", "description"}
+                        or _norm(str(key)) == "manualoperationid" or is_sensitive(str(key))):
                     continue
                 if isinstance(value, bool):
                     extras.append(f"{humanize_key(key)}: {'Yes' if value else 'No'}")
@@ -6738,12 +6740,12 @@ def _project_logged_time_ranking_answer(
                     if not (ps <= dt_cmp <= pe):
                         continue
             mins = 0.0
-            if entry.get("minutes") is not None:
-                mins = float(entry["minutes"])
+            if entry.get("durationMs") is not None:
+                mins = float(entry["durationMs"]) / 60000.0
+            elif entry.get("hours") is not None or entry.get("minutes") is not None:
+                mins = float(entry.get("hours") or 0) * 60.0 + float(entry.get("minutes") or 0)
             elif entry.get("duration") is not None:
                 mins = float(entry["duration"])
-            elif entry.get("hours") is not None:
-                mins = float(entry["hours"]) * 60.0
             elif entry.get("seconds") is not None:
                 mins = float(entry["seconds"]) / 60.0
             if mins > 0:
@@ -7128,13 +7130,17 @@ def _entity_priority_answer(question: str, workspace_id: str | None = None) -> E
     return None
 
 
+_WORK_SESSION_PERIOD = (
+    r"(?:(?:in|during|for|on)\s+)?"
+    r"(?:today|yesterday|(?:(?:this|last|previous|prior|past)\s+(?:week|month|quarter|year)))"
+)
 _WORK_SESSION_RE = re.compile(
     r"(?:"
-    r"(?:on\s+)?which\s+(?:project\s+)?tasks?\s+(?:(?:is|are)\s+)?([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working(?:\s+on)?|handling)\s+today"
+    rf"(?:on\s+)?which\s+(?:project\s+)?tasks?\s+(?:(?:is|are)\s+)?([A-Za-z][A-Za-z0-9 .'-]{{1,50}}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working(?:\s+on)?|handling)\s+{_WORK_SESSION_PERIOD}"
     r"|what\s+tasks?\s+have\s+been\s+assigned\s+to\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+for\s+today"
-    r"|can\s+you\s+tell\s+me\s+which\s+tasks?\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+is\s+(?:currently\s+)?working\s+on\s+today"
-    r"|what\s+is\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:currently\s+)?occupied\s+with\s+today"
-    r"|([A-Za-z][A-Za-z0-9 .'-]{1,50}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working\s+on|handling)\s+which\s+(?:project\s+)?tasks?\s+today"
+    rf"|can\s+you\s+tell\s+me\s+which\s+tasks?\s+([A-Za-z][A-Za-z0-9 .'-]{{1,50}}?)\s+is\s+(?:currently\s+)?working\s+on\s+{_WORK_SESSION_PERIOD}"
+    rf"|what\s+is\s+([A-Za-z][A-Za-z0-9 .'-]{{1,50}}?)\s+(?:currently\s+)?occupied\s+with\s+{_WORK_SESSION_PERIOD}"
+    rf"|([A-Za-z][A-Za-z0-9 .'-]{{1,50}}?)\s+(?:(?:is|are)\s+)?(?:currently\s+)?(?:working\s+on|handling)\s+which\s+(?:project\s+)?tasks?\s+{_WORK_SESSION_PERIOD}"
     r")[?.!]*\s*$",
     re.IGNORECASE,
 )
@@ -7146,8 +7152,9 @@ def _work_session_answer(
     is_admin: bool = False,
     workspace_id: str | None = None,
 ) -> ExactResult | None:
-    """Retrieve today's active/recorded tasks for an employee from the 'worksessions' collection."""
-    m = _WORK_SESSION_RE.search(" ".join((question or "").split()))
+    """Retrieve recorded tasks for an employee over the requested period."""
+    text = " ".join((question or "").split())
+    m = _WORK_SESSION_RE.search(text)
     if not m:
         return None
     person = next((g for g in m.groups() if g), "").strip(" .?!'\"")
@@ -7198,8 +7205,17 @@ def _work_session_answer(
             timings={"plan": 0, "db": 0},
         )
 
-    date_key = _workspace_now(workspace_id, db=db).strftime("%Y-%m-%d")
-    clauses = [{"user": {"$in": _id_variants([u_id])}}, {"workDateKey": date_key}]
+    anchor = _workspace_now(workspace_id, db=db)
+    period = _extract_period(text, anchor=anchor, workspace_id=workspace_id)
+    if period is None:
+        period = _extract_period("today", anchor=anchor, workspace_id=workspace_id)
+    start = period["start"].date()
+    end = period["end"].date()
+    date_label = start.isoformat() if start == end else f"{start.isoformat()} to {end.isoformat()}"
+    clauses = [
+        {"user": {"$in": _id_variants([u_id])}},
+        {"workDateKey": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
+    ]
     ws_flt = _workspace_filter("worksessions", workspace_id, db)
     if ws_flt:
         clauses.append(ws_flt)
@@ -7222,21 +7238,179 @@ def _work_session_answer(
 
     if not seen_tasks:
         return ExactResult(
-            collection="worksessions", total=0, records=[], conditions=f"user={u_name}, date={date_key}",
+            collection="worksessions", total=0, records=[], conditions=f"user={u_name}, date={date_label}",
             complete=True, source="worksessions", operation="list",
-            direct_answer=f"No work session tasks were recorded for **{u_name}** on {date_key}.",
+            direct_answer=f"No work session tasks were recorded for **{u_name}** during {date_label}.",
             timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
         )
 
-    lines = [f"**Work Session Tasks for {u_name} ({date_key}):**"]
+    lines = [f"**Work Session Tasks for {u_name} ({date_label}):**"]
     for title, proj, kind in seen_tasks.values():
         meta = " — ".join(p for p in (proj, kind) if p)
         lines.append(f"- {title}" + (f" ({meta})" if meta else ""))
 
     return ExactResult(
         collection="worksessions", total=len(seen_tasks), records=[],
-        conditions=f"user={u_name}, date={date_key}",
+        conditions=f"user={u_name}, date={date_label}",
         complete=True, source="worksessions", operation="list",
+        direct_answer="\n".join(lines),
+        timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+    )
+
+
+_EMPLOYEE_TASK_SUMMARY_RE = re.compile(
+    r"(?:task\s+summ?[ae]ry|work\s+summ?[ae]ry)\s+(?:of|for)\s+([A-Za-z][A-Za-z0-9 .'-]{1,50}?)"
+    r"(?:\s+(?:(?:for|in|during)\s+)?(?:this|the\s+current|last|previous)?\s*(?:month|week|day|today|yesterday))?[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _employee_task_summary_answer(
+    question: str,
+    current_user_id: str | None = None,
+    is_admin: bool = False,
+    workspace_id: str | None = None,
+) -> ExactResult | None:
+    """Summarize tasks worked on, logged time per task, and total hours per project for an employee."""
+    text = " ".join((question or "").split())
+    m = _EMPLOYEE_TASK_SUMMARY_RE.search(text)
+    if not m:
+        return None
+    person = m.group(1).strip(" .?!'\"")
+    if not person:
+        return None
+
+    started = time.perf_counter()
+    db = mongo_service.traced_db()
+    if person.lower() in {"me", "my", "myself"} and current_user_id:
+        matches = list(db["users"].find({"_id": {"$in": _id_variants([current_user_id])}}, {"_id": 1, "name": 1, "fullName": 1, "email": 1}))
+    else:
+        matches = _users_named_in_workspace(person, workspace_id, db)
+    if not matches:
+        return ExactResult(
+            collection="cards", total=0, records=[], conditions=f"user={person}",
+            complete=True, source="cards", operation="aggregate",
+            direct_answer=f"No matching employee was found in this workspace for '{person}'.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    u = matches[0]
+    u_id = u["_id"]
+    u_name = u.get("name") or u.get("fullName") or u.get("email") or person
+    if not is_admin and current_user_id and str(u_id) != str(current_user_id):
+        return ExactResult(
+            collection="cards", total=0, records=[], conditions="unauthorized",
+            complete=True, source="auth", operation="aggregate",
+            direct_answer="You are not authorized to view other employees' task summaries.",
+            timings={"plan": 0, "db": 0},
+        )
+
+    period = _extract_period(text, workspace_id=workspace_id)
+    now = _workspace_now(workspace_id, db=db)
+    if isinstance(period, dict) and period.get("start") and period.get("end"):
+        p_start = period["start"].replace(tzinfo=None)
+        p_end = period["end"].replace(tzinfo=None)
+        p_label = _period_label(period) or "the requested period"
+    else:
+        p_start = now.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        p_end = now.replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=None)
+        p_label = now.strftime("%Y-%m-%d")
+
+    u_id_strs = {str(v) for v in _id_variants([u_id])}
+    c_clauses = [{"loggedTime.user": {"$in": _id_variants([u_id])}}, {"isDeleted": {"$ne": True}}]
+    c_ws = _workspace_filter("cards", workspace_id, db)
+    if c_ws:
+        c_clauses.append(c_ws)
+    cards = list(db["cards"].find(_and_merge(*c_clauses), {"_id": 1, "title": 1, "name": 1, "board": 1, "boardId": 1, "loggedTime": 1}))
+
+    board_ids = {c.get("board") or c.get("boardId") for c in cards if (c.get("board") or c.get("boardId")) is not None}
+    boards_map: dict[str, str] = {}
+    if board_ids:
+        for b in db["boards"].find({"_id": {"$in": _id_variants(list(board_ids))}}, {"_id": 1, "name": 1, "title": 1}):
+            boards_map[str(b["_id"])] = b.get("name") or b.get("title") or str(b["_id"])
+
+    task_mins: dict[str, float] = {}
+    task_proj: dict[str, str] = {}
+    proj_mins: dict[str, float] = {}
+    for c in cards:
+        t_name = c.get("title") or c.get("name") or str(c["_id"])
+        p_name = boards_map.get(str(c.get("board") or c.get("boardId") or ""), "Unassigned Project")
+        for entry in c.get("loggedTime") or []:
+            if not isinstance(entry, dict):
+                continue
+            uid_val = entry.get("user") or entry.get("userId")
+            if uid_val is None or str(uid_val) not in u_id_strs:
+                continue
+            wdk = entry.get("workDateKey")
+            if isinstance(wdk, str) and len(wdk) >= 10:
+                if not (p_start.strftime("%Y-%m-%d") <= wdk[:10] <= p_end.strftime("%Y-%m-%d")):
+                    continue
+            else:
+                dt_val = entry.get("loggedAt") or entry.get("date") or entry.get("createdAt")
+                if isinstance(dt_val, datetime):
+                    dt_cmp = dt_val.replace(tzinfo=None)
+                    if not (p_start <= dt_cmp <= p_end):
+                        continue
+            mins = 0.0
+            if entry.get("durationMs") is not None:
+                mins = float(entry["durationMs"]) / 60000.0
+            elif entry.get("hours") is not None or entry.get("minutes") is not None:
+                mins = float(entry.get("hours") or 0) * 60.0 + float(entry.get("minutes") or 0)
+            elif entry.get("duration") is not None:
+                mins = float(entry["duration"])
+            elif entry.get("seconds") is not None:
+                mins = float(entry["seconds"]) / 60.0
+            if mins > 0:
+                task_mins[t_name] = task_mins.get(t_name, 0.0) + mins
+                task_proj[t_name] = p_name
+                proj_mins[p_name] = proj_mins.get(p_name, 0.0) + mins
+
+    # Also include work-session tasks in the period
+    ws_tasks: set[str] = set()
+    if "worksessions" in db.list_collection_names():
+        ws_clauses = [
+            {"user": {"$in": _id_variants([u_id])}},
+            {"workDateKey": {"$gte": p_start.strftime("%Y-%m-%d"), "$lte": p_end.strftime("%Y-%m-%d")}},
+        ]
+        ws_f = _workspace_filter("worksessions", workspace_id, db)
+        if ws_f:
+            ws_clauses.append(ws_f)
+        for sess in db["worksessions"].find(_and_merge(*ws_clauses), {"segments": 1}):
+            for seg in sess.get("segments") or []:
+                if isinstance(seg, dict) and seg.get("taskTitle"):
+                    ws_tasks.add(seg["taskTitle"].strip())
+
+    total_mins = sum(task_mins.values())
+    if not task_mins and not ws_tasks:
+        return ExactResult(
+            collection="cards", total=0, records=[], conditions=f"user={u_name}, period={p_label}",
+            complete=True, source="cards", operation="aggregate",
+            direct_answer=f"No task activity or logged time was found for **{u_name}** during {p_label}.",
+            timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
+        )
+
+    lines = [
+        f"**Task Summary for {u_name} ({p_label})**",
+        f"- **Total Logged Time:** {round(total_mins / 60.0, 2)} hrs ({int(round(total_mins))} mins)",
+    ]
+    if proj_mins:
+        lines.append("\n**Hours by Project:**")
+        for p_name, mins in sorted(proj_mins.items(), key=lambda kv: kv[1], reverse=True):
+            lines.append(f"- {p_name}: {round(mins / 60.0, 2)} hrs ({int(round(mins))} mins)")
+    if task_mins:
+        lines.append("\n**Tasks Logged:**")
+        for t_name, mins in sorted(task_mins.items(), key=lambda kv: kv[1], reverse=True)[:25]:
+            lines.append(f"- {t_name} ({task_proj.get(t_name, '')}): {round(mins / 60.0, 2)} hrs ({int(round(mins))} mins)")
+    extra_ws = sorted(ws_tasks - set(task_mins.keys()))
+    if extra_ws:
+        lines.append("\n**Other Work-Session Tasks:**")
+        for t_name in extra_ws[:15]:
+            lines.append(f"- {t_name}")
+
+    return ExactResult(
+        collection="cards", total=len(task_mins) or len(ws_tasks), records=[],
+        conditions=f"user={u_name}, period={p_label}",
+        complete=True, source="cards", operation="aggregate",
         direct_answer="\n".join(lines),
         timings={"plan": 0, "db": round((time.perf_counter() - started) * 1000)},
     )

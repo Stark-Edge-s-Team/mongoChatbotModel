@@ -1,0 +1,88 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 2056 >>
+stream
+BT
+1 0 0 1 50 750 Tm /F2 16 Tf (STARK EDGE CHATBOT - USER & CAPABILITIES GUIDE) Tj
+1 0 0 1 50 728 Tm /F1 10 Tf (Complete reference for supported questions, data sources, and RBAC rules.) Tj
+1 0 0 1 50 702 Tm /F2 12 Tf (1. ACCOUNT & WORKSPACE IDENTITY) Tj
+1 0 0 1 50 684 Tm /F1 10 Tf (- Self-Identity: 'Who am I currently logged in as?', 'What are my account details?') Tj
+1 0 0 1 50 668 Tm /F1 10 Tf (- Workspace & Roles: 'Who is the owner of Stark Edge?', 'Who are the admins of Stark Edge?') Tj
+1 0 0 1 50 652 Tm /F1 10 Tf (- Job Title / Designation \(users.title\): 'What is the job title of Vikas?', 'What is) Tj
+1 0 0 1 50 636 Tm /F1 10 Tf (designation of Akshit Behl?') Tj
+1 0 0 1 50 610 Tm /F2 12 Tf (2. ATTENDANCE & MISSING EMPLOYEES \(attendancedays\)) Tj
+1 0 0 1 50 592 Tm /F1 10 Tf (- Formula: Not Marked Present = Total Active Employees - Unique Employees Marked Present) Tj
+1 0 0 1 50 576 Tm /F1 10 Tf (- Personal: 'Was I late on 14 December 2026?', 'How many hours did I work last week?') Tj
+1 0 0 1 50 560 Tm /F1 10 Tf (- Check-in \(Admin\): 'Is Vikas checked in today?', 'Is Vikas present today?') Tj
+1 0 0 1 50 544 Tm /F1 10 Tf (- Team Summary \(Admin\): 'Who is absent today?', 'Show today's complete attendance summary.') Tj
+1 0 0 1 50 528 Tm /F1 10 Tf (- Late / WFH \(Admin\): 'Who came late this month?', 'Who is working from home today?') Tj
+1 0 0 1 50 502 Tm /F2 12 Tf (3. PROJECTS, TASKS & WORK SESSIONS \(boards, cards, worksessions\)) Tj
+1 0 0 1 50 484 Tm /F1 10 Tf (- Project Status: 'Show completed projects in this workspace.', 'What is the current status) Tj
+1 0 0 1 50 468 Tm /F1 10 Tf (of Flow Task?') Tj
+1 0 0 1 50 452 Tm /F1 10 Tf (- Descriptions: 'What is the description of Flow Task?' \(HTML converted to clean text\)) Tj
+1 0 0 1 50 436 Tm /F1 10 Tf (- Priority & Counts: 'How many high-priority tasks are in Flow Task?') Tj
+1 0 0 1 50 420 Tm /F1 10 Tf (- Team Members: 'Who are the members of Flow Task?') Tj
+1 0 0 1 50 404 Tm /F1 10 Tf (- Work Sessions: 'Which tasks is Harmanpreet currently working on today?') Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 1831 >>
+stream
+BT
+1 0 0 1 50 750 Tm /F2 12 Tf (4. LOGGED TIME & EMPLOYEE TASK SUMMARIES \(cards.loggedTime\)) Tj
+1 0 0 1 50 732 Tm /F1 10 Tf (- Uses durationMs / 60000 \(or hours * 60 + minutes\) for accurate totals.) Tj
+1 0 0 1 50 716 Tm /F1 10 Tf (- Employee Task Summary: 'Task summary of Vikas for this month', 'Task summary of Vikas this) Tj
+1 0 0 1 50 700 Tm /F1 10 Tf (week') Tj
+1 0 0 1 50 684 Tm /F1 10 Tf (- Project/Task Ranking: 'Who logged the most time in Flow Task this month?') Tj
+1 0 0 1 50 668 Tm /F1 10 Tf (- Workspace Ranking: 'Who logged the least time in this month?') Tj
+1 0 0 1 50 642 Tm /F2 12 Tf (5. LEAVE REQUESTS, BALANCES & HOLIDAYS \(leaverequests, holidays\)) Tj
+1 0 0 1 50 624 Tm /F1 10 Tf (- Leave History: 'Show Vikas leave requests.', 'Who is on leave today?') Tj
+1 0 0 1 50 608 Tm /F1 10 Tf (- Leave Superlatives: 'Who took the most approved leave days this month?') Tj
+1 0 0 1 50 592 Tm /F1 10 Tf (- Policies & Holidays: 'What is the leave policy for my workspace?', 'What are the upcoming) Tj
+1 0 0 1 50 576 Tm /F1 10 Tf (company holidays?') Tj
+1 0 0 1 50 550 Tm /F2 12 Tf (6. ROLE-BASED ACCESS CONTROL \(RBAC\) & ERROR HANDLING) Tj
+1 0 0 1 50 532 Tm /F1 10 Tf (- Guest / Anonymous: Blocked from all private workspace and employee data.) Tj
+1 0 0 1 50 516 Tm /F1 10 Tf (- Employee \(Non-Admin\): Can view own attendance, logged time, task summary, leaves, and) Tj
+1 0 0 1 50 500 Tm /F1 10 Tf (policies.) Tj
+1 0 0 1 50 484 Tm /F1 10 Tf (- Admin: Full read-only access within the authorized workspace.) Tj
+1 0 0 1 50 468 Tm /F1 10 Tf (- No Internet / DB Unreachable: Shows 'No internet connection. Please check your network) Tj
+1 0 0 1 50 452 Tm /F1 10 Tf (connection and try again.') Tj
+1 0 0 1 50 436 Tm /F1 10 Tf (- Read-Only: Never reveals passwords/tokens/API keys and refuses delete/modify requests.) Tj
+ET
+endstream
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000266 00000 n 
+0000000402 00000 n 
+0000002510 00000 n 
+0000002646 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+4529
+%%EOF

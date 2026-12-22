@@ -1436,6 +1436,16 @@ def _ask_impl(
             _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
             return result
 
+    if settings.STRUCTURED_QUERIES and structured_query._EMPLOYEE_TASK_SUMMARY_RE.search(" ".join((query_text or "").split())):
+        exact_summary = structured_query._employee_task_summary_answer(
+            query_text, current_user_id=scope.user_id, is_admin=scope.is_admin, workspace_id=scope.workspace_id
+        )
+        if exact_summary is not None:
+            retrieval_logger.set_intent("employee_task_summary", "Matched employee task summary")
+            result = _exact_answer(question, exact_summary, history, memory_context=memory_context)
+            _remember(session_id, question, result, edit_index, chat_owner_id, workspace_id=scope.workspace_id)
+            return result
+
     cache_history = history
     normalized_question = question.casefold()
     # An immediate repeat should use the same context key as the original request.

@@ -74,6 +74,31 @@ class LoggedTimeQueryTests(SimpleTestCase):
         self.assertEqual(result.total, 1)
         self.assertIn("6h 45m", result.direct_answer)
 
+    def test_hyphenated_date_filters_to_one_day_and_hides_manual_operation_id(self):
+        self.db.cards.update_one(
+            {"title": "Chatbot"},
+            {"$set": {"loggedTime.0.manualOperationId": "manual-123"}},
+        )
+        self.db.cards.insert_one({
+            "_id": ObjectId(),
+            "title": "Another task",
+            "board": self.board_id,
+            "status": "in-progress",
+            "loggedTime": [{
+                "user": self.user_id,
+                "date": datetime(2026, 11, 17),
+                "hours": 2,
+                "minutes": 0,
+            }],
+        })
+
+        result = self.answer("show logged time of vikas for 16-Nov-2026")
+
+        self.assertEqual(result.total, 1)
+        self.assertIn("2026-11-16", result.direct_answer)
+        self.assertNotIn("2026-11-17", result.direct_answer)
+        self.assertNotIn("Manual Operation Id", result.direct_answer)
+
     def test_explicit_project_filter_is_preserved(self):
         result = self.answer("show logged time of vikas in project office for previous month")
 

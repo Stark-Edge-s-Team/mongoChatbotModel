@@ -68,7 +68,7 @@ An enterprise-grade, retrieval-augmented intelligence system designed to answer 
 - **Natural Date & Status Parsing**:
   - Specific day lookups (e.g. `who is on leave on 13 nov` -> filters approved leaves across `00:00:00` to `23:59:59.999999` boundaries).
   - Status classification (`APPROVED`, `PENDING`, `REJECTED`, `CANCELLED_BY_REQUESTER`, `CANCELLED_BY_ADMIN`).
-  - Superlative aggregates (e.g. `who has least leaves in oct`, `who takes most leaves`).
+  - Superlative aggregates (e.g. `who has least leaves in oct`, `who takes most leaves`).   
 
 ### B. Dynamic ID Sanitization & Privacy Shield
 - **Zero Raw ID Exposure**: Raw database ObjectIds (such as `68f0d3a8445a827910e3956d`) are never displayed to the frontend.

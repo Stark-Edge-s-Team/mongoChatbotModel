@@ -58,6 +58,52 @@ class WorkSessionTests(SimpleTestCase):
         self.assertIsNotNone(result)
         self.assertIn("Fix login bug", result.direct_answer)
 
+    def test_named_person_previous_week_lists_only_tasks_from_that_week(self):
+        vishal_id = ObjectId()
+        self.db.users.insert_one(
+            {"_id": vishal_id, "name": "Vishal Sharma", "workspaceId": self.workspace_id})
+        for date_key, title in (
+            ("2026-12-13", "Outside previous week"),
+            ("2026-12-14", "Monday task"),
+            ("2026-12-20", "Sunday task"),
+        ):
+            self.db.worksessions.insert_one({
+                "user": vishal_id,
+                "workspaceId": self.workspace_id,
+                "workDateKey": date_key,
+                "segments": [{"taskTitle": title, "projectName": "Chatbot", "kind": "TASK"}],
+            })
+
+        with (
+            patch.object(structured_query.mongo_service, "traced_db", return_value=self.db),
+            patch.object(structured_query, "_workspace_now", return_value=NOW),
+        ):
+            result = structured_query._work_session_answer(
+                "Vishal working on which task in previous week",
+                is_admin=True,
+                workspace_id=str(self.workspace_id),
+            )
+
+        self.assertIsNotNone(result)
+        self.assertIn("Monday task", result.direct_answer)
+        self.assertIn("Sunday task", result.direct_answer)
+        self.assertNotIn("Outside previous week", result.direct_answer)
+
+        self.db.worksessions.delete_many({"user": vishal_id})
+        with (
+            patch.object(structured_query.mongo_service, "traced_db", return_value=self.db),
+            patch.object(structured_query, "_workspace_now", return_value=NOW),
+        ):
+            empty_result = structured_query._work_session_answer(
+                "Vishal working on which task in previous week",
+                is_admin=True,
+                workspace_id=str(self.workspace_id),
+            )
+
+        self.assertIsNotNone(empty_result)
+        self.assertIn("No work session tasks were recorded", empty_result.direct_answer)
+        self.assertIn("2026-12-14 to 2026-12-20", empty_result.direct_answer)
+
     def test_unknown_named_person_still_reported(self):
         result = self.ask("which task is Zzzunknown working on today")
         self.assertIsNotNone(result)
